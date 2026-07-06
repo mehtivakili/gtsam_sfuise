@@ -1,0 +1,7 @@
+build/
+*.csv
+*.png
+!docs/*.png
+!trajectory_comparison.png
+const1/
+__pycache__/

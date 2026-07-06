@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
     gravity_W << 0.0, 0.0, 9.81;
 
     // Tag offset in IMU body frame (no calibration data, assume zero)
-    const gtsam::Point3 tag_in_imu(0.0, 0.0, 0.0);
+    const gtsam::Point3 tag_in_imu(-0.012, 0.001, 0.091);
 
     // Transform from world frame to UWB anchor frame.
     // Anchors appear to be in the same frame, so use identity.
@@ -382,7 +382,7 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------
     auto rot_prior_noise = gtsam::noiseModel::Isotropic::Sigma(3, 1e-2);
     auto pos_prior_noise = gtsam::noiseModel::Isotropic::Sigma(3, 1e-2);
-    auto bias_prior_noise = gtsam::noiseModel::Isotropic::Sigma(6, 1e-2);
+    auto bias_prior_noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.5);
 
     // Anchor the first 3 knots strongly for boundary support
     for (int k = 0; k < 3; ++k) {
@@ -398,10 +398,10 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------
     // IMU spline factors
     // -----------------------------------------------------------------
-    const double sigma_acc = 0.357;      // sqrt(1 / 7.8483)
-    const double sigma_gyro = 0.190;     // sqrt(1 / 27.5646)
-    const double sigma_ba_dot = 0.044;   // sqrt(1 / 514.9887)
-    const double sigma_bg_dot = 0.018;   // sqrt(1 / 2950.6680)
+    const double sigma_acc = 0.00365;
+    const double sigma_gyro = 0.000367;
+    const double sigma_ba_dot = 4.33e-5;
+    const double sigma_bg_dot = 2.66e-6;
 
     gtsam::Vector imu_sigmas(12);
     imu_sigmas.segment<3>(0).setConstant(sigma_acc);
@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------
     // TDOA spline factors
     // -----------------------------------------------------------------
-    auto tdoa_noise = gtsam::noiseModel::Isotropic::Sigma(1, 0.15);
+    auto tdoa_noise = gtsam::noiseModel::Isotropic::Sigma(1, 0.00333);
 
     int tdoa_factor_count = 0;
     int tdoa_skipped_anchor = 0;
@@ -517,7 +517,7 @@ int main(int argc, char** argv) {
     if (use_isam2) {
       std::cout << "\n=== Running iSAM2 (Batch mode) ===" << std::endl;
       gtsam::ISAM2Params parameters;
-      parameters.relinearizeThreshold = 0.1;
+      parameters.relinearizeThreshold = 0.01;
       parameters.relinearizeSkip = 1;
       gtsam::ISAM2 isam(parameters);
       
