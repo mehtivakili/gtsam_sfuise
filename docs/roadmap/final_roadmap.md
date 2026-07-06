@@ -22,10 +22,14 @@ To match the Ceres solver weights used in SFUISE, the following GTSAM standard d
 - **Bias Random Walk (Acc)**: $\sigma_{ba\_dot} = 4.33e-5$
 - **Bias Random Walk (Gyro)**: $\sigma_{bg\_dot} = 2.66e-6$
 
-### 3. Current Results
-- **Optimization Status**: The iSAM2 batch solver successfully optimizes the 95,000+ factor graph.
-- **RMSE**: The current trajectory error is **~10.3 cm** (down from ~19cm).
+### 3. Spline Evaluation for True Physical State
+- **B-Spline Evaluation**: The graph optimizes the 1423 control knots of the approximating B-spline. Because B-spline knots do not perfectly lie on the physical trajectory, exporting the raw knots to calculate error is incorrect.
+- **Physical Trajectory Math**: To extract the true physical state at each knot timestamp ($u=0$), the position is mathematically evaluated using the 3 adjacent knots: `P_true = 1/6*P_{k-1} + 4/6*P_k + 1/6*P_{k+1}`. The rotation is evaluated identically using the exponential map on the SO(3) manifold.
 
+### 4. Current Results
+- **Batch Processing**: A bash script successfully batch-processes all 6 datasets in the `const1` folder.
+- **Optimization Status**: The iSAM2 batch solver successfully optimizes the 95,000+ factor graph for each trial.
+- **RMSE**: By accurately evaluating the true physical B-spline, the current trajectory error has dropped to **8.5cm - 13.3cm** across the 6 `const1 tdoa2` trials.
 ## Next Steps to Reach Target (5cm)
 - **Problem**: The remaining error gap is caused by Non-Line-of-Sight (NLOS) UWB measurements. The original SFUISE code handles this via robust outlier rejection (pruning residuals > 0.3m).
 - **Final Target Approach**: Implement a robust noise model in GTSAM (e.g., `gtsam::noiseModel::Robust::Create` with a Huber estimator) for the `TDOASplineFactor` to dynamically downweight UWB outliers during optimization.
