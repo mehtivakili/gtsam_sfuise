@@ -1,0 +1,2397 @@
+
+
+GitHub https://github.com/KIT-ISAS/SFUISE/ write the math of this integration I wanna see if when this implementation is in continuous time is the imu preintegration still discrete? void integrateStep(int64_t prevTime, int64_t dt_, const ImuData& imu, Eigen::Matrix3d& Rs, Eigen::Vector3d& Ps, Eigen::Vector3d& Vs) { static bool first_imu = false; static Eigen::Vector3d acc_0; static Eigen::Vector3d gyr_0; Eigen::Vector3d linear_acceleration = imu.accel; Eigen::Vector3d angular_velocity = imu.gyro; if (!first_imu) { first_imu = true; acc_0 = linear_acceleration; gyr_0 = angular_velocity; } Eigen::Vector3d g = calib_param.gravity; Eigen::Vector3d ba; Eigen::Vector3d bg; Eigen::Matrix<double, 6, 1> bias = spline_local.itpBias(prevTime); ba = bias.head<3>(); bg = bias.tail<3>(); double dt = dt_ * NS_TO_S; Eigen::Vector3d un_acc_0; un_acc_0 = Rs * (acc_0 - ba) - g; Eigen::Vector3d un_gyr = 0.5 * (gyr_0 + angular_velocity) - bg; Rs *= Quater::deltaQ(un_gyr * dt).toRotationMatrix(); Eigen::Vector3d un_acc_1 = Rs * (linear_acceleration - ba) - g; Eigen::Vector3d un_acc = 0.5 * (un_acc_0 + un_acc_1); Ps += dt * Vs + 0.5 * dt * dt * un_acc; Vs += dt * un_acc; acc_0 = linear_acceleration; gyr_0 = angular_velocity; } void integration(const int64_t curTime, Eigen::Quaterniond& qs, Eigen::Vector3d& Ps) { std::vector<ImuData> imu_vec; getIMUInterval(last_imu_t_ns, curTime, imu_vec); if (!imu_vec.empty()) { Eigen::Quaterniond qs0; spline_local.itpQuaternion(last_imu_t_ns, &qs0); Eigen::Matrix3d Rs0(qs0); Eigen::Vector3d Ps0 = spline_local.itpPosition(last_imu_t_ns); Eigen::Vector3d Vs0 = spline_local.itpPosition<1>(last_imu_t_ns); for(size_t i = 0; i < imu_vec.size(); i++) { int64_t dt; int64_t t_ns = imu_vec[i].time_ns; if(i == 0) { dt = t_ns - last_imu_t_ns; } else { dt = t_ns - imu_vec[i - 1].time_ns; } integrateStep(last_imu_t_ns, dt, imu_vec[i], Rs0, Ps0, Vs0); } qs = Eigen::Quaterniond(Rs0); Ps = Ps0; } else { qs = spline_local.extrapolateOrtKnot(1); Ps = spline_local.extrapolatePosKnot(1); } } bool getIMUInterval(int64_t t0, int64_t t1, std::vector<ImuData>& imu_vec) { if(imu_buff.empty()) { printf("No IMU available. \n"); return false; } int idx = 0; while(imu_buff.at(idx).time_ns <= std::min(imu_buff.back().time_ns, t1)) { imu_vec.push_back(imu_buff.at(idx)); idx++; if(idx >= imu_buff.size()) break; } return true; }
+
+
+I’ll map the code to the underlying continuous-time IMU equations, then show exactly which numerical quadrature this implementation uses and whether that makes the preintegration discrete.
+Read resource
+I found the implementation in sfuise/src/SplineFusion.cpp. The key detail is that it initializes from the spline at last_imu_t_ns, then advances sample-by-sample using each IMU timestamp interval.
+Received app response
+Thought for 41s
+Yes: even if the trajectory model is continuous-time, this IMU integration is still discrete. The spline gives continuous-time states/biases, but this function propagates using sample-to-sample IMU measurements and a finite-step numerical integrator.
+The relevant implementation is in sfuise/src/SplineFusion.cpp: it initializes R,p,vR,p,v from the spline at last_imu_t_ns, then loops over IMU samples and calls integrateStep(...) for each timestamp interval.
+________________________________________
+1. Continuous-time IMU dynamics
+Ignoring noise, the usual continuous-time strapdown IMU equations are
+R˙(t)=R(t) [ωm(t)−bg(t)]×R˙(t)=R(t)[ωm(t)−bg(t)]×v˙(t)=R(t) [am(t)−ba(t)]−gv˙(t)=R(t)[am(t)−ba(t)]−gp˙(t)=v(t)p˙(t)=v(t)
+where
+R(t)∈SO(3)R(t)∈SO(3)
+is body-to-world rotation,
+p(t),v(t)∈R3p(t),v(t)∈R3
+are world-frame position and velocity,
+am(t),ωm(t)am(t),ωm(t)
+are measured accelerometer and gyroscope signals,
+ba(t),bg(t)ba(t),bg(t)
+are accelerometer and gyro biases, and
+gg
+is the gravity vector in the world/navigation frame.
+The exact continuous-time integration from titi to ti+1ti+1 would be
+Ri+1=Ri Texp⁡(∫titi+1[ωm(τ)−bg(τ)]×dτ)Ri+1=RiTexp(∫titi+1[ωm(τ)−bg(τ)]×dτ)vi+1=vi+∫titi+1(R(τ)[am(τ)−ba(τ)]−g)dτvi+1=vi+∫titi+1(R(τ)[am(τ)−ba(τ)]−g)dτpi+1=pi+∫titi+1v(τ)dτpi+1=pi+∫titi+1v(τ)dτ
+where Texp⁡Texp is a time-ordered exponential.
+That is the continuous-time math.
+________________________________________
+2. What the code actually implements
+For two consecutive IMU samples,
+(tk−1,ak−1,ωk−1)(tk−1,ak−1,ωk−1)
+and
+(tk,ak,ωk),(tk,ak,ωk),
+define
+Δtk=tk−tk−1.Δtk=tk−tk−1.
+The code first gets bias from the spline:
+b(tprev)=[ba(tprev)bg(tprev)]=spline_local.itpBias(prevTime)b(tprev)=[ba(tprev)bg(tprev)]=spline_local.itpBias(prevTime)
+so
+ba=ba(tprev),bg=bg(tprev).ba=ba(tprev),bg=bg(tprev).
+Then the previous world-frame acceleration is
+αk−1=Rk−1(ak−1−ba)−g.αk−1=Rk−1(ak−1−ba)−g.
+The gyro is midpoint-integrated:
+ωˉk=12(ωk−1+ωk)−bg.ωˉk=21(ωk−1+ωk)−bg.
+Then rotation is updated by
+Rk=Rk−1 ΔRkRk=Rk−1ΔRk
+with
+ΔRk=Rot(δq(ωˉkΔtk)).ΔRk=Rot(δq(ωˉkΔtk)).
+But note that their deltaQ is not the exact quaternion exponential. It is the small-angle approximation
+δq(θ)=[112θ].δq(θ)=[121θ].
+In the repository, deltaQ is defined as
+Eigen::Quaterniond(1.0,θx/2,θy/2,θz/2),Eigen::Quaterniond(1.0,θx/2,θy/2,θz/2),
+so this is a first-order quaternion increment, not an exact
+exp⁡(12θ).exp(21θ).
+After updating RkRk, the current acceleration is computed as
+αk=Rk(ak−ba)−g.αk=Rk(ak−ba)−g.
+Then the code averages acceleration trapezoidally:
+αˉk=12(αk−1+αk).αˉk=21(αk−1+αk).
+Finally,
+pk=pk−1+Δtkvk−1+12Δtk2αˉkpk=pk−1+Δtkvk−1+21Δtk2αˉkvk=vk−1+Δtkαˉk.vk=vk−1+Δtkαˉk.
+That is exactly what these lines implement:
+αk−1=Rk−1(ak−1−ba)−gαk−1=Rk−1(ak−1−ba)−gωˉk=12(ωk−1+ωk)−bgωˉk=21(ωk−1+ωk)−bgRk=Rk−1δRkRk=Rk−1δRkαk=Rk(ak−ba)−gαk=Rk(ak−ba)−gαˉk=12(αk−1+αk)αˉk=21(αk−1+αk)pk=pk−1+Δtkvk−1+12Δtk2αˉkpk=pk−1+Δtkvk−1+21Δtk2αˉkvk=vk−1+Δtkαˉk.vk=vk−1+Δtkαˉk.
+________________________________________
+3. So is the IMU preintegration discrete?
+Yes. The IMU integration here is discrete.
+More precisely:
+The state representation is continuous-time because the trajectory and bias are represented with splines:
+R(t),p(t),ba(t),bg(t)R(t),p(t),ba(t),bg(t)
+can be interpolated at arbitrary times.
+But the IMU propagation in this code is not continuous integration of the IMU differential equations. It is a discrete numerical approximation over sampled IMU intervals:
+[tk−1,tk].[tk−1,tk].
+It uses:
+midpoint rule for gyromidpoint rule for gyrotrapezoidal / averaged acceleration for acceltrapezoidal / averaged acceleration for accelfinite Δt updates for R,v,p.finite Δt updates for R,v,p.
+So the implementation is closer to a discrete-time IMU forward integration or midpoint preintegration-style propagation, not an analytic continuous-time preintegration.
+________________________________________
+4. Important implementation detail
+Inside the loop, the code calls:
+integrateStep(last_imu_t_ns, dt, imu_vec[i], Rs0, Ps0, Vs0);
+So prevTime is always passed as
+tprev=last_imu_t_nstprev=last_imu_t_ns
+not as the actual previous IMU time tk−1tk−1. Therefore the bias used inside each step is
+ba=ba(last_imu_t_ns),bg=bg(last_imu_t_ns)ba=ba(last_imu_t_ns),bg=bg(last_imu_t_ns)
+for every sub-step in that loop, rather than
+ba(tk−1),bg(tk−1).ba(tk−1),bg(tk−1).
+So mathematically, the implemented bias model during this propagation is approximately piecewise constant over the whole propagation interval:
+ba(t)≈ba(t0),bg(t)≈bg(t0).ba(t)≈ba(t0),bg(t)≈bg(t0).
+That is another reason this is not a fully continuous-time IMU integral, even though the bias source comes from a continuous spline.
+________________________________________
+5. Compact final form
+The code implements this discrete recursion:
+ωˉk=ωk−1+ωk2−bg(t0)ωˉk=2ωk−1+ωk−bg(t0)Rk=Rk−1Rot⁡([112ωˉkΔtk])Rk=Rk−1Rot([121ωˉkΔtk])αk−1=Rk−1(ak−1−ba(t0))−gαk−1=Rk−1(ak−1−ba(t0))−gαk=Rk(ak−ba(t0))−gαk=Rk(ak−ba(t0))−gαˉk=12(αk−1+αk)αˉk=21(αk−1+αk)vk=vk−1+Δtkαˉkvk=vk−1+Δtkαˉkpk=pk−1+Δtkvk−1+12Δtk2αˉkpk=pk−1+Δtkvk−1+21Δtk2αˉk
+So the answer is:
+The trajectory/bias model is continuous-time, but this IMU integration/preintegration is still discrete because it numerically integrates over sampled IMU intervals using finite ΔtΔt updates.
+
+
+so can we say our discrete is that high speed that we don't need to make it continuous so we query the value to tune other values like when we fuse it with uwb data? tell me how are those terms work together how the continuous uwb formulation fuses with this imu preintergrarion like discrete data?
+
+
+Yes, that is the right direction: the IMU is sampled fast enough that discrete numerical integration is usually acceptable, while the spline provides a continuous-time trajectory that other sensors can query at their own timestamps. I’ll connect that to how UWB residuals and IMU constraints work together in this repo.
+Received app response
+The optimization confirms the architecture: each measurement stream builds residuals against the same spline state. IMU, TDOA, and TOA windows are all passed into the same Linearizer, then solved together.
+Received app response
+Thought for 42s
+Yes, you can say it like this, with one important correction:
+The IMU samples are high-rate discrete measurements, so we approximate their continuous dynamics with small discrete steps. But the estimator still uses a continuous-time spline so that UWB, IMU, bias, gravity, and calibration terms can all be evaluated at their own timestamps.
+In SFUISE specifically, the function you showed is mainly used to propagate / initialize the next spline knot. In the actual optimization, the code does not only use classical keyframe-to-keyframe IMU preintegration. It also builds continuous-time IMU residuals by querying the spline’s velocity/acceleration/angular velocity at each IMU timestamp. The optimizer passes imu_window, tdoa_window, and toa_window into the same Linearizer, so all of them constrain the same spline control points.
+________________________________________
+1. The shared continuous-time state
+Think of the estimator state as spline control points:
+X={pi,qi,bi}i=0NX={pi,qi,bi}i=0N
+From those knots, the spline can give continuous-time quantities:
+p(t),R(t),p˙(t),p¨(t),ω(t),ba(t),bg(t)p(t),R(t),p˙(t),p¨(t),ω(t),ba(t),bg(t)
+So even though measurements arrive at discrete times, the state is queried continuously:
+timu,k,tuwb,j,ttdoa,ltimu,k,tuwb,j,ttdoa,l
+can all be different.
+That is the main benefit of continuous-time fusion.
+________________________________________
+2. IMU residual in the optimizer
+For an IMU measurement at time tktk,
+zkimu=(ak,ωk)zkimu=(ak,ωk)
+the spline predicts what the IMU should have measured.
+The gyro residual is
+rω(tk)=ωspline(tk)−ωk+bg(tk)rω(tk)=ωspline(tk)−ωk+bg(tk)
+and the accelerometer residual is
+ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)
+This is exactly the structure in Residuals::imuResidual: it queries quaternion and rotational velocity from the spline, queries bias, uses spline second derivative for acceleration, and compares those predicted values against the IMU sample.
+So the IMU data is discrete in time:
+{tk,ak,ωk}{tk,ak,ωk}
+but the model used to explain it is continuous:
+R(tk),p¨(tk),ba(tk),bg(tk).R(tk),p¨(tk),ba(tk),bg(tk).
+That is why this is continuous-time estimation with discrete measurements, not fully discrete-time filtering.
+________________________________________
+3. UWB TOA residual
+For a TOA/range measurement to anchor AiAi, the code forms the tag position as
+ptagW(t)=R(t)o+p(t)ptagW(t)=R(t)o+p(t)
+where oo is the tag offset in the body frame.
+Then it transforms from world/navigation frame WW into the UWB anchor frame UU:
+ptagU(t)=RUWptagW(t)+tUWptagU(t)=RUWptagW(t)+tUW
+The predicted range is
+ρ^i(t)=∥ptagU(t)−Ai∥ρ^i(t)=ptagU(t)−Ai
+so the TOA residual is
+rTOA(t)=∥RUW(R(t)o+p(t))+tUW−Ai∥−zTOA−dirTOA(t)=∥RUW(R(t)o+p(t))+tUW−Ai∥−zTOA−di
+where didi is the anchor-specific TOA offset. This matches toaResidual, where the code computes the tag position from interpolated spline pose, transforms it to the UWB frame, and subtracts the measured TOA and distance offset.
+________________________________________
+4. UWB TDOA residual
+For TDOA between anchors AiAi and AjAj, the prediction is a difference of ranges:
+z^TDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥z^TDOA(t)=ptagU(t)−Aj−ptagU(t)−Ai
+so the residual is
+rTDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥−zTDOArTDOA(t)=ptagU(t)−Aj−ptagU(t)−Ai−zTDOA
+This is also directly implemented in tdoaResidual.
+________________________________________
+5. How the terms work together
+The full optimization is roughly:
+min⁡X,g,TUW,o∑k(∥rω(tkimu)∥Wω2+∥ra(tkimu)∥Wa2)+∑l∥rUWB(tluwb)∥Wuwb2+∑k∥b(tk+1)−b(tk)∥Wb2X,g,TUW,omink∑(∥rω(tkimu)∥Wω2+∥ra(tkimu)∥Wa2)+l∑∥rUWB(tluwb)∥Wuwb2+k∑∥b(tk+1)−b(tk)∥Wb2
+where
+rUWBrUWB
+is either TOA or TDOA depending on the dataset/configuration.
+In the code, the optimizer does this:
+if (!imu_window.empty()) lopt(imu_window);
+if (!tdoa_window.empty()) lopt(tdoa_window);
+if (!toa_window.empty()) lopt(toa_window);
+So IMU, TDOA, and TOA residuals are accumulated into one Hessian/gradient system and solved together.
+The UWB linearizer also scales residuals by
+1NuwbNuwb1
+and by the UWB weight
+wuwbwuwb
+before adding them to the system.
+________________________________________
+6. The key intuition
+The IMU is high-rate, so between two IMU samples,
+ΔtimuΔtimu
+is small. That makes discrete integration such as midpoint or trapezoidal integration accurate enough for propagation.
+But UWB is lower-rate and asynchronous. UWB may arrive at a time that is not exactly a spline knot and not exactly an IMU timestamp:
+tuwb≠tknot,tuwb≠timutuwb=tknot,tuwb=timu
+So the continuous-time spline lets you evaluate
+p(tuwb),R(tuwb)p(tuwb),R(tuwb)
+directly, without forcing UWB to align with IMU frames.
+That is the fusion idea:
+IMU gives dense local motion constraintsIMU gives dense local motion constraintsUWB gives sparse absolute/geometric position constraintsUWB gives sparse absolute/geometric position constraintsspline connects them continuously in timespline connects them continuously in time
+________________________________________
+7. About your sentence
+A good way to say it is:
+The IMU is sampled at high rate, so we can use discrete numerical integration or discrete IMU residuals without explicitly making the IMU measurements continuous. The continuous-time spline is used as the common trajectory representation, allowing low-rate asynchronous UWB measurements to query pose at their exact timestamps and jointly optimize the same states with the IMU constraints.
+One thing I would avoid saying is:
+“We do not need continuous time because IMU is high speed.”
+More accurate:
+“We do not need a continuous analytic IMU integral between every sample because the IMU sampling interval is small. But we still use a continuous-time trajectory representation so UWB and IMU can be fused at arbitrary timestamps.”
+That distinction matters.
+________________________________________
+8. Final picture
+You can think of it like this:
+Discrete IMU samples→dense dynamic constraintsDiscrete IMU samples→dense dynamic constraintsDiscrete UWB samples→sparse range constraintsDiscrete UWB samples→sparse range constraintsContinuous spline→query p(t),R(t),R˙(t),p¨(t),b(t) at any measurement timeContinuous spline→query p(t),R(t),R˙(t),p¨(t),b(t) at any measurement time
+So yes: the measurements are discrete, the IMU propagation can be discrete, but the fusion is continuous-time because all residuals query the same continuous spline trajectory at their exact timestamps.
+
+
+The gyro residual is r ω  (t k  )=ω spline  (t k  )−ω k  +b g  (t k  ) and the accelerometer residual is r a  (t k  )=R(t k  ) ⊤ ( p ¨  (t k  )+g)−a k  +b a  (t k  ) so here there is no integration and I wanna know within each sample time imu data arrives it comes to this interpolatino and spline formulation or it integrated then feed in optimizer and spline formulation I don't quite get this and don't understand how is the relation of the parameters here in imu and uwb
+
+
+You are right to question this. There are two different IMU uses in this code, and mixing them makes it confusing.
+The main answer
+For the optimizer, the IMU is not first integrated and then fed as preintegrated factors.
+Instead, each raw IMU sample is used directly:
+(ak,ωk,tk)(ak,ωk,tk)
+At each IMU timestamp tktk, the spline is queried:
+R(tk),ωspline(tk),p¨(tk),ba(tk),bg(tk)R(tk),ωspline(tk),p¨(tk),ba(tk),bg(tk)
+Then the code builds residuals:
+rω(tk)=ωspline(tk)−ωk+bg(tk)rω(tk)=ωspline(tk)−ωk+bg(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)
+So in the optimization cost, there is no IMU preintegration factor. It is a continuous-time raw-IMU residual.
+The IMU integration function you showed earlier is mostly used to predict / initialize the next spline knot, not to create the main IMU residual used in optimization.
+________________________________________
+Two paths in the code
+Path A: IMU integration for propagation / initialization
+This part:
+integration(next_knot_TimeNs, q_ini, pos_ini);
+uses the function you showed:
+integrateStep(...)
+It starts from the current spline state:
+R(t0),p(t0),v(t0)R(t0),p(t0),v(t0)
+then integrates IMU samples forward:
+Rk+1,pk+1,vk+1Rk+1,pk+1,vk+1
+This gives an estimated pose for the new spline knot:
+qini,piniqini,pini
+Then the system adds that as an initial guess for the next control point.
+So this integration answers:
+“Where should the next spline knot roughly be before optimization?”
+It is a prediction step.
+It is not the final fusion model.
+________________________________________
+Path B: Raw IMU residuals inside optimization
+Later, during optimization, the system uses IMU data differently.
+For each raw IMU sample at time tktk, it asks the spline:
+What acceleration and angular velocity does the current spline imply at tk?What acceleration and angular velocity does the current spline imply at tk?
+Then it compares that to the real IMU measurement.
+So the optimizer minimizes:
+∑k∥ωspline(tk)−ωk+bg(tk)∥2k∑∥ωspline(tk)−ωk+bg(tk)∥2+∑k∥R(tk)⊤(p¨(tk)+g)−ak+ba(tk)∥2+k∑R(tk)⊤(p¨(tk)+g)−ak+ba(tk)2
+This answers:
+“Do the spline motion and bias explain the IMU samples?”
+That is the actual continuous-time IMU formulation.
+________________________________________
+Why no integration is needed in the residual
+In classical discrete-time VIO, you often have states only at keyframes:
+xi,xjxi,xj
+Then IMU samples between them are integrated into one preintegration factor:
+ΔRij,Δvij,ΔpijΔRij,Δvij,Δpij
+That factor connects two states:
+xi↔xjxi↔xj
+But here the spline already represents the whole trajectory continuously:
+p(t),R(t)p(t),R(t)
+So for every IMU timestamp, the model can directly evaluate:
+R˙(t),p¨(t)R˙(t),p¨(t)
+Therefore it does not need to compress many IMU samples into one preintegrated factor.
+Instead of saying:
+integrate IMU to constrain two keyframesintegrate IMU to constrain two keyframes
+this system says:
+differentiate spline and compare to each IMU sampledifferentiate spline and compare to each IMU sample
+That is the central difference.
+________________________________________
+Relation between IMU and UWB parameters
+The unknowns being optimized are shared. Roughly:
+X={pi,qi,bi,g,TUW}X={pi,qi,bi,g,TUW}
+where:
+pi,qipi,qi
+are spline pose control points,
+bi=[ba,ibg,i]bi=[ba,ibg,i]
+are bias spline control points,
+gg
+is gravity,
+TUW=(RUW,tUW)TUW=(RUW,tUW)
+is the transform between the navigation/world frame and UWB anchor frame.
+The IMU residual depends on:
+R(tk),p¨(tk),ba(tk),bg(tk),gR(tk),p¨(tk),ba(tk),bg(tk),g
+So IMU mainly constrains:
+orientation, acceleration shape, velocity consistency, gravity, biasesorientation, acceleration shape, velocity consistency, gravity, biases
+The UWB residual depends on:
+p(tj),R(tj),TUW,op(tj),R(tj),TUW,o
+where oo is the tag offset from body/IMU frame.
+For TOA:
+rTOA(tj)=∥RUW(R(tj)o+p(tj))+tUW−Ai∥−zjrTOA(tj)=∥RUW(R(tj)o+p(tj))+tUW−Ai∥−zj
+For TDOA:
+rTDOA(tj)=∥ptagU(tj)−Ab∥−∥ptagU(tj)−Aa∥−zjrTDOA(tj)=ptagU(tj)−Ab−ptagU(tj)−Aa−zj
+So UWB mainly constrains:
+absolute/global position and UWB-frame alignmentabsolute/global position and UWB-frame alignment
+________________________________________
+How they fuse together
+They fuse because they modify the same spline knots.
+Imagine one spline segment controlled by nearby knots:
+p3,q3,p4,q4,p5,q5,p6,q6p3,q3,p4,q4,p5,q5,p6,q6
+An IMU measurement at time tktk inside that segment creates a residual involving those nearby knots:
+rimu(tk)→{p3,q3,p4,q4,p5,q5,p6,q6,b3,b4,b5,b6,g}rimu(tk)→{p3,q3,p4,q4,p5,q5,p6,q6,b3,b4,b5,b6,g}
+A UWB measurement at time tjtj inside the same segment creates another residual involving mostly the same pose knots:
+ruwb(tj)→{p3,q3,p4,q4,p5,q5,p6,q6,TUW}ruwb(tj)→{p3,q3,p4,q4,p5,q5,p6,q6,TUW}
+Then the optimizer solves one problem:
+min⁡∑∥rimu∥2+∑∥ruwb∥2+∑∥rbias∥2min∑∥rimu∥2+∑∥ruwb∥2+∑∥rbias∥2
+So IMU and UWB do not need to have the same timestamp. They meet through the shared spline control points.
+________________________________________
+Simple mental model
+Think of the spline as a flexible curve.
+The IMU says:
+“The curve’s acceleration and angular velocity at these many high-rate times should match my IMU measurements.”
+The UWB says:
+“The curve’s position at these lower-rate times should produce the measured ranges to anchors.”
+The optimizer bends the same curve until both are satisfied.
+________________________________________
+Where the integration fits
+The integration function is like a motion prediction:
+old spline state+IMU integration→initial guess for new knotold spline state+IMU integration→initial guess for new knot
+The residual formulation is the actual correction/fusion:
+spline prediction at measurement time−sensor measurement→optimization residualspline prediction at measurement time−sensor measurement→optimization residual
+So the pipeline is:
+Raw IMU samples→used once for knot propagationRaw IMU samples→used once for knot propagation
+and also:
+Raw IMU samples→raw IMU residuals in optimizerRaw IMU samples→raw IMU residuals in optimizer
+The first helps initialize the next state.
+The second is what actually fuses IMU with UWB.
+Final answer:
+Within each IMU sample time, the optimizer queries the continuous spline and compares the spline-implied IMU reading to the raw IMU measurement. It does not integrate IMU first into a preintegrated measurement for the optimizer. The discrete integration code is mainly for predicting the next spline knot before optimization.
+
+
+so you mean each noisy measurement directly feed in the optimizer instead of integrating and make the data more valuable? or what I think is wrong?
+
+
+Your thinking is partly wrong, but the confusion is very reasonable.
+It is not:
+noisy IMU sample→optimizer blindly trusts itnoisy IMU sample→optimizer blindly trusts it
+It is more like:
+many noisy IMU samples→weighted residuals→least-squares optimizer→smooth spline that best explains all sensorsmany noisy IMU samples→weighted residuals→least-squares optimizer→smooth spline that best explains all sensors
+So yes, each IMU measurement is used directly, but not as a perfect truth. It enters as a noisy constraint with a weight/covariance.
+________________________________________
+1. Does direct raw IMU make the data less valuable?
+No.
+Integrating IMU does not magically make it more valuable. Integration mainly compresses many samples into one factor.
+For example, classical preintegration does this:
+{ak,ωk}k=ij→ΔRij,Δvij,Δpij{ak,ωk}k=ij→ΔRij,Δvij,Δpij
+Then the optimizer uses one factor between two keyframes.
+But this continuous-time spline method does this instead:
+(ak,ωk,tk)→rimu(tk)(ak,ωk,tk)→rimu(tk)
+for every IMU sample.
+So it does not throw away information. It keeps the IMU samples as individual constraints.
+Actually, raw-sample residuals can be more natural for continuous-time splines, because the spline can be queried exactly at each IMU timestamp.
+________________________________________
+2. Why noisy samples do not destroy the optimizer
+Suppose one accelerometer measurement is noisy:
+ak=atrue(tk)+nkak=atrue(tk)+nk
+The residual becomes noisy too:
+ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)
+But the optimizer sees hundreds or thousands of such residuals. Random noise tends to average out statistically.
+The cost is weighted:
+min⁡∑k∥ra(tk)∥Wa2+∑k∥rω(tk)∥Wω2+∑j∥ruwb(tj)∥Wuwb2mink∑∥ra(tk)∥Wa2+k∑∥rω(tk)∥Wω2+j∑∥ruwb(tj)∥Wuwb2
+The weights tell the optimizer how much to trust each sensor.
+High IMU noise means lower IMU weight.
+High UWB noise means lower UWB weight.
+Good IMU means stronger motion constraint.
+Good UWB means stronger global position correction.
+So the optimizer is not saying:
+rk=0for every samplerk=0for every sample
+It is saying:
+find the smooth trajectory that makes all residuals small in a weighted sense.find the smooth trajectory that makes all residuals small in a weighted sense.
+________________________________________
+3. What preintegration really does
+Preintegration is useful when your states are discrete keyframes:
+xi,xjxi,xj
+and you do not want to create a residual for every IMU sample.
+So you compress the IMU data between two keyframes:
+many IMU samples→one relative motion constraintmany IMU samples→one relative motion constraint
+That gives you:
+ΔRij,Δvij,ΔpijΔRij,Δvij,Δpij
+Then the optimizer uses:
+rpreint(xi,xj,ΔR,Δv,Δp)rpreint(xi,xj,ΔR,Δv,Δp)
+This is efficient and standard in discrete-time VIO.
+But for a continuous-time spline, you already have a smooth trajectory. You can evaluate its acceleration and angular velocity directly. So you do not need to first integrate IMU to compare between two states.
+________________________________________
+4. Why raw IMU residual is valid here
+The IMU measurement model is instantaneous:
+Gyro measures angular velocity:
+ωm(t)=ω(t)+bg(t)+ng(t)ωm(t)=ω(t)+bg(t)+ng(t)
+Accelerometer measures specific force:
+am(t)=R(t)⊤(p¨(t)+g)+ba(t)+na(t)am(t)=R(t)⊤(p¨(t)+g)+ba(t)+na(t)
+So at each sample time tktk, it is completely valid to compare:
+ωm(tk)withωspline(tk)+bg(tk)ωm(tk)withωspline(tk)+bg(tk)
+and
+am(tk)withR(tk)⊤(p¨(tk)+g)+ba(tk)am(tk)withR(tk)⊤(p¨(tk)+g)+ba(tk)
+That is not wrong. That is the direct continuous-time measurement model.
+________________________________________
+5. What integration gives vs what spline residual gives
+Integration asks:
+If I integrate IMU from ti to tj, where do I end up?If I integrate IMU from ti to tj, where do I end up?
+Raw spline residual asks:
+At time tk, does the spline’s acceleration/angular velocity match the IMU?At time tk, does the spline’s acceleration/angular velocity match the IMU?
+They are two different ways to use the same data.
+Preintegration:
+IMU constrains relative motion between two statesIMU constrains relative motion between two states
+Continuous-time raw residual:
+IMU constrains the derivatives of the trajectoryIMU constrains the derivatives of the trajectory
+Since splines give derivatives naturally, the second method is very suitable.
+________________________________________
+6. Relation to UWB
+UWB gives position/range information, not acceleration.
+At a UWB time tjtj, the optimizer queries:
+p(tj),R(tj)p(tj),R(tj)
+and computes a range residual.
+For example:
+ruwb(tj)=∥ptag(tj)−Ai∥−zjruwb(tj)=∥ptag(tj)−Ai∥−zj
+The IMU says:
+the shape and derivatives of the trajectory should match inertial motionthe shape and derivatives of the trajectory should match inertial motion
+The UWB says:
+the trajectory position should match anchor rangesthe trajectory position should match anchor ranges
+Together:
+IMU gives smooth high-rate motion shapeIMU gives smooth high-rate motion shapeUWB corrects drift and gives global position observabilityUWB corrects drift and gives global position observability
+The spline is the shared object that both sensors pull on.
+________________________________________
+7. So should we say “raw noisy data is directly fed”?
+A better statement is:
+The raw IMU samples are used directly as probabilistic residuals in the optimizer. They are not trusted individually; they are weighted according to their noise and jointly optimized with UWB residuals. Preintegration is not necessary here because the continuous-time spline can be differentiated and queried at every IMU timestamp.
+That is the clean explanation.
+________________________________________
+8. Important distinction
+Your idea:
+“Integrating makes the data more valuable.”
+Not exactly.
+Integration makes data more compact, not necessarily more valuable.
+It can also accumulate bias error and noise over time:
+small bias error→large drift after integrationsmall bias error→large drift after integration
+Using raw residuals avoids hiding this inside one integrated factor. The optimizer can directly adjust:
+ba(t),bg(t),R(t),p(t),gba(t),bg(t),R(t),p(t),g
+so the spline prediction better explains the raw measurements.
+________________________________________
+Final answer:
+Yes, each IMU sample is used directly in the optimizer, but as a noisy weighted residual, not as a hard truth. Integration is mainly useful for discrete keyframe methods or for predicting initial knots. In this continuous-time spline formulation, the spline itself provides velocity, acceleration, and angular velocity, so the optimizer compares those directly to raw IMU samples while UWB constrains the spline position at UWB timestamps.
+
+
+the thing I worry about is as our imu is at 1000hz the optimizer would explode within 10 minute to include all data but the preintegrator reduce this to 1/20 or 1/50 whenever other sensor data is available but here updating the spline in each possible data with a noisy data when other's sensors data aren't available seems useless to me and explode the optimizer
+
+
+Thought for a couple of seconds
+Your worry is correct in principle. If this system kept all 1000 Hz IMU samples for 10 minutes in one batch optimization, it would absolutely become too large.
+But this code does not optimize over all past data forever. It uses a sliding-window spline optimizer.
+So the real design is:
+high-rate IMU samples→only inside current active spline window→discard old measurements/stateshigh-rate IMU samples→only inside current active spline window→discard old measurements/states
+not:
+10 minutes of 1000 Hz IMU→one giant optimizer10 minutes of 1000 Hz IMU→one giant optimizer
+________________________________________
+1. Your concern: data explosion
+At 1000 Hz for 10 minutes:
+1000×60×10=600,0001000×60×10=600,000
+IMU samples.
+If each sample creates accel + gyro residuals:
+6×600,000=3,600,0006×600,000=3,600,000
+scalar residuals.
+That would be too expensive for a normal nonlinear optimizer, especially if you also add UWB, bias terms, calibration, gravity, and spline control points.
+So yes, using every IMU sample forever would explode.
+________________________________________
+2. Why this implementation does not explode
+The code updates only measurements inside the current spline time window:
+int64_t t_window_l = spline_local.minTimeNs();
+int64_t t_window_r = spline_local.maxTimeNs();
+Then it only keeps measurements satisfying:
+twindow,left≤tmeasurement≤twindow,righttwindow,left≤tmeasurement≤twindow,right
+Old measurements are removed from the buffer/window. This happens in updateMeasurements(...), and the optimizer calls it for IMU and UWB before solving.
+So the optimizer size is controlled by:
+window duration=number of active knotscontrol point frequencywindow duration=control point frequencynumber of active knots
+not by total trajectory duration.
+________________________________________
+3. Approximate residual count inside a window
+Suppose the active spline window is 2 seconds.
+At 1000 Hz IMU:
+Nimu=1000×2=2000Nimu=1000×2=2000
+Each IMU sample gives 6 scalar residuals:
+6×2000=120006×2000=12000
+That is large, but not impossible, especially because each spline residual only touches a few nearby spline knots due to local B-spline support.
+If the window is 5 seconds:
+Nimu=5000Nimu=50006×5000=300006×5000=30000
+Now it becomes heavier.
+So your concern becomes important when:
+fimu×Twindowfimu×Twindow
+is large.
+________________________________________
+4. Is it useless to use IMU when UWB is not available?
+Not useless, but it depends.
+When UWB is absent, IMU still constrains the local shape of the trajectory:
+ω(t),p¨(t),ba(t),bg(t)ω(t),p¨(t),ba(t),bg(t)
+So IMU can say:
+“The spline should have this angular velocity and acceleration profile.”
+But IMU alone cannot fully stop global drift. Without UWB or another absolute sensor, position will still drift over time.
+So IMU-only constraints are useful for:
+short-term smooth motionshort-term smooth motionorientation propagationorientation propagationvelocity/acceleration consistencyvelocity/acceleration consistencybias estimation, if enough excitation existsbias estimation, if enough excitation exists
+But they are weak for:
+long-term absolute positionlong-term absolute position
+That is exactly why UWB is helpful.
+So you are right that keeping huge amounts of IMU-only data when no correcting sensor exists can be inefficient. It may improve local smoothness, but after some point the computational cost may not justify the benefit.
+________________________________________
+5. Why preintegration reduces data
+Classical IMU preintegration does this:
+1000 Hz IMU between two keyframes→1 preintegrated factor1000 Hz IMU between two keyframes→1 preintegrated factor
+If keyframes are 20 Hz, then 1000 Hz becomes:
+100020=50201000=50
+So every 50 IMU samples become one factor.
+That is efficient.
+The cost is that preintegration gives a constraint between discrete states:
+xi↔xjxi↔xj
+while the spline method uses measurement residuals directly:
+rimu(tk)rimu(tk)
+So the spline method preserves exact timestamp usage, but pays more residual cost.
+________________________________________
+6. Why this spline method may still be okay
+It can still be practical because of three things.
+First, it uses a sliding window, not full history.
+Second, each residual only affects a small number of spline control points. It is not dense over the whole trajectory.
+Third, the code normalizes residual weights by number of samples. For IMU, the inverse variances are divided by num_imu, so more IMU samples do not simply make the IMU dominate infinitely.
+That last point matters. The code does approximately:
+Wa←WaNimuWa←NimuWaWω←WωNimuWω←NimuWω
+So if there are more IMU samples in the window, the total IMU contribution is kept more balanced.
+This does not remove computational cost, but it prevents the cost function from being overwhelmed just because IMU rate is high.
+________________________________________
+7. Still, your criticism is valid
+A raw 1000 Hz IMU residual formulation can be wasteful.
+In practice, people often do one of these:
+Option A: Downsample IMU residuals
+Use, for example:
+1000 Hz→200 Hz1000 Hz→200 Hz
+or
+1000 Hz→100 Hz1000 Hz→100 Hz
+This is often fine if the motion bandwidth is not extremely high.
+Option B: Use every nth IMU sample
+For optimization:
+k=0,5,10,15,…k=0,5,10,15,…
+while keeping full-rate IMU only for propagation.
+Option C: Preintegrate between spline knots
+Instead of raw residuals at every IMU time, build one preintegrated factor between neighboring spline knot times:
+ti→ti+1ti→ti+1
+This reduces residual count strongly.
+Option D: Preintegrate between UWB updates
+This is the classical idea:
+IMU between UWBj and UWBj+1→1 factorIMU between UWBj and UWBj+1→1 factor
+But this makes the formulation more discrete-time.
+Option E: Use continuous-time inertial integral residuals
+You can integrate spline-predicted IMU over intervals and compare with integrated IMU. This is more complex but can reduce residual count while retaining a continuous-time trajectory.
+________________________________________
+8. What this repo seems to be doing
+This repo uses both ideas, but for different purposes:
+IMU integration→initialize / propagate next spline knotIMU integration→initialize / propagate next spline knotraw IMU residuals→actual optimizationraw IMU residuals→actual optimization
+During optimization, the system adds:
+lopt(imu_window);
+lopt(tdoa_window);
+lopt(toa_window);
+so raw IMU, TDOA, and TOA are all residual sources in the same optimization.
+But because old states are removed after the window is full, this is not a full-history optimizer. The code removes old spline states after the window reaches full size.
+________________________________________
+9. The clean way to say the tradeoff
+Your intuition can be phrased like this:
+At 1000 Hz, raw IMU residuals are informative but computationally expensive. A continuous-time spline optimizer can use them directly inside a bounded sliding window, but for long windows or high-rate IMUs it is often better to downsample, marginalize, or preintegrate to avoid unnecessary residual growth.
+That is correct.
+I would not say:
+“Using raw noisy IMU is useless.”
+Better:
+“Using all raw IMU samples may be redundant and inefficient if the sampling rate is far above the motion bandwidth or if no other sensor constrains drift for long periods.”
+That is the more accurate criticism.
+________________________________________
+10. Final answer
+You are right to worry about optimizer explosion.
+The reason this implementation survives is that it uses a sliding window, not all 10 minutes of IMU. Inside that window, every IMU sample can become a residual, but old measurements and old spline knots are removed. Still, at 1000 Hz, the raw residual approach can be computationally heavy.
+So the tradeoff is:
+raw IMU residuals=accurate timestamp-level continuous-time fitting, but many residualsraw IMU residuals=accurate timestamp-level continuous-time fitting, but many residualspreintegration=compact and efficient, but more discrete and interval-basedpreintegration=compact and efficient, but more discrete and interval-based
+For a 1000 Hz IMU, it is completely reasonable to consider downsampling or preintegration, especially if the spline window is large or the platform motion does not need full 1000 Hz information.
+
+
+so tell me whatever this repo does to the imu measurements and how fuse it with uwb data
+
+
+Thought for a couple of seconds
+Here is what this repo does with IMU measurements and how it fuses them with UWB.
+1. IMU is used in two different ways
+This repo uses IMU for:
+A. propagation / initializationA. propagation / initialization
+and
+B. optimization residualsB. optimization residuals
+These are not the same thing.
+________________________________________
+A. IMU integration for propagation
+The function you first showed:
+integrateStep(...)
+integration(...)
+is used when the system wants to create a new spline knot.
+It starts from the current spline state:
+R(t0),p(t0),v(t0)R(t0),p(t0),v(t0)
+then integrates IMU samples forward using a discrete midpoint/trapezoidal method:
+ωˉk=12(ωk−1+ωk)−bgωˉk=21(ωk−1+ωk)−bgRk=Rk−1ΔRkRk=Rk−1ΔRkaˉk=12[Rk−1(ak−1−ba)−g+Rk(ak−ba)−g]aˉk=21[Rk−1(ak−1−ba)−g+Rk(ak−ba)−g]vk=vk−1+Δtkaˉkvk=vk−1+Δtkaˉkpk=pk−1+Δtkvk−1+12Δtk2aˉkpk=pk−1+Δtkvk−1+21Δtk2aˉk
+So this part is discrete IMU integration. It is used to predict a reasonable initial pose for the next spline control point. The code gets the starting quaternion, position, and velocity from the spline, integrates the IMU interval, and returns the predicted q,pq,p.
+In simple words:
+IMU integration gives the next knot an initial guessIMU integration gives the next knot an initial guess
+It is not the main fusion factor.
+________________________________________
+B. Raw IMU residuals in optimization
+During optimization, the repo does not use the integrated IMU result as the main IMU factor.
+Instead, it uses every IMU measurement in the current sliding window as a raw residual.
+For each IMU sample:
+(tk,ak,ωk)(tk,ak,ωk)
+the spline is queried at exactly that timestamp:
+R(tk),ωspline(tk),p¨(tk),ba(tk),bg(tk)R(tk),ωspline(tk),p¨(tk),ba(tk),bg(tk)
+Then the IMU residual is built as:
+rω(tk)=ωspline(tk)−ωk+bg(tk)rω(tk)=ωspline(tk)−ωk+bg(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)ra(tk)=R(tk)⊤(p¨(tk)+g)−ak+ba(tk)
+This is implemented in Residuals::imuResidual. The code queries spline orientation, rotational velocity, bias, and second derivative of position, then compares them to the measured gyro and accelerometer.
+So the optimizer uses IMU like this:
+raw IMU sample→spline-predicted IMU→residualraw IMU sample→spline-predicted IMU→residual
+not like this:
+raw IMU samples→preintegrated factor→optimizerraw IMU samples→preintegrated factor→optimizer
+________________________________________
+2. What the IMU residual constrains
+The IMU residual constrains the shape and derivatives of the spline.
+The accelerometer residual constrains:
+p¨(t),R(t),ba(t),gp¨(t),R(t),ba(t),g
+The gyro residual constrains:
+ω(t),R(t),bg(t)ω(t),R(t),bg(t)
+So IMU helps estimate:
+orientationorientationlocal motion / accelerationlocal motion / accelerationvelocity consistencyvelocity consistencyaccelerometer and gyro biasaccelerometer and gyro biasgravity directiongravity direction
+But IMU alone drifts in global position.
+________________________________________
+3. Bias handling
+Bias is also represented by the spline.
+At each IMU timestamp:
+b(tk)=[ba(tk)bg(tk)]b(tk)=[ba(tk)bg(tk)]
+The optimizer estimates these bias values through bias control points.
+The code also adds a bias smoothness/random-walk-style constraint:
+rba=ba(tk+1)−ba(tk)rba=ba(tk+1)−ba(tk)rbg=bg(tk+1)−bg(tk)rbg=bg(tk+1)−bg(tk)
+This discourages bias from changing too violently between IMU samples. In Linearizer, after IMU residuals, the code loops through consecutive IMU measurements and adds residuals for bias differences.
+So the IMU part is roughly:
+∑k∥ra(tk)∥2+∑k∥rω(tk)∥2+∑k∥b(tk+1)−b(tk)∥2k∑∥ra(tk)∥2+k∑∥rω(tk)∥2+k∑∥b(tk+1)−b(tk)∥2
+________________________________________
+4. UWB measurement model
+UWB is also used as residuals in the same optimizer.
+There are two possible UWB modes:
+TOA / rangeTOA / range
+or
+TDOA / range differenceTDOA / range difference
+depending on the config.
+________________________________________
+A. TOA residual
+For a TOA measurement to anchor AiAi, the repo predicts tag position like this:
+Body/tag offset:
+oo
+Body pose from spline:
+R(t),p(t)R(t),p(t)
+Tag position in world frame:
+ptagW(t)=R(t)o+p(t)ptagW(t)=R(t)o+p(t)
+Transform into UWB anchor frame:
+ptagU(t)=RUWptagW(t)+tUWptagU(t)=RUWptagW(t)+tUW
+Then predicted range:
+ρ^i(t)=∥ptagU(t)−Ai∥ρ^i(t)=∥ptagU(t)−Ai∥
+TOA residual:
+rTOA(t)=∥ptagU(t)−Ai∥−zTOA−dirTOA(t)=∥ptagU(t)−Ai∥−zTOA−di
+where didi is an anchor-specific distance offset.
+This is implemented in toaResidual: it queries the spline pose at the TOA timestamp, applies the tag offset and UWB transform, then compares predicted range to the measured range.
+________________________________________
+B. TDOA residual
+For TDOA, the measurement is a difference of ranges between two anchors Ai,AjAi,Aj.
+Predicted TDOA:
+z^TDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥z^TDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥
+Residual:
+rTDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥−zTDOArTDOA(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥−zTDOA
+This is implemented in tdoaResidual.
+________________________________________
+5. How IMU and UWB are fused
+They are fused because they are added to the same optimization problem.
+Before optimization, the repo updates measurement windows:
+updateMeasurements(imu_window, imu_buff);
+updateMeasurements(tdoa_window, tdoa_buff);
+updateMeasurements(toa_window, toa_buff);
+Then inside optimize, it does:
+if (!imu_window.empty()) lopt(imu_window);
+if (!tdoa_window.empty()) lopt(tdoa_window);
+if (!toa_window.empty()) lopt(toa_window);
+So IMU, TDOA, and TOA residuals all add terms into the same Hessian/gradient system.
+The objective is basically:
+min⁡X∑k∥rimu(tk)∥2+∑j∥ruwb(tj)∥2+∑k∥rbias(tk)∥2Xmink∑∥rimu(tk)∥2+j∑∥ruwb(tj)∥2+k∑∥rbias(tk)∥2
+where the optimized variables include:
+X={pi,qi,bi,g,RUW,tUW}X={pi,qi,bi,g,RUW,tUW}
+That means:
+IMU and UWB both pull on the same spline control pointsIMU and UWB both pull on the same spline control points
+________________________________________
+6. The role of each sensor
+IMU gives high-rate motion constraints:
+orientationorientationangular velocityangular velocitylinear accelerationlinear accelerationshort-term motion smoothnessshort-term motion smoothness
+But IMU drifts.
+UWB gives lower-rate geometric constraints:
+absolute rangeabsolute range
+or
+range differencerange difference
+UWB helps correct global drift.
+So the fusion is:
+IMU determines local motion shapeIMU determines local motion shapeUWB anchors the trajectory globallyUWB anchors the trajectory globallyspline connects both continuously in timespline connects both continuously in time
+________________________________________
+7. Why continuous-time spline matters
+IMU and UWB do not need to arrive at the same timestamps.
+IMU may be:
+1000 Hz1000 Hz
+UWB may be:
+10 Hz,20 Hz,50 Hz10 Hz,20 Hz,50 Hz
+The spline allows the system to query:
+p(t),R(t),p¨(t),ω(t),b(t)p(t),R(t),p¨(t),ω(t),b(t)
+at any measurement time.
+So for IMU timestamp tkimutkimu:
+query spline at tkimuquery spline at tkimu
+For UWB timestamp tjuwbtjuwb:
+query spline at tjuwbquery spline at tjuwb
+They are fused through the shared spline knots.
+________________________________________
+8. Does the optimizer use all IMU forever?
+No.
+It uses a sliding window.
+Measurements are only kept if they lie inside:
+twindow,left≤t≤twindow,righttwindow,left≤t≤twindow,right
+Old measurements are removed from the buffer/window. The function updateMeasurements performs this windowing before optimization.
+So the repo does not optimize over 10 minutes of 1000 Hz IMU data at once.
+It optimizes over the active spline window.
+________________________________________
+9. Final summary
+What this repo does:
+1. IMU integration is used to initialize/predict new spline knots.1. IMU integration is used to initialize/predict new spline knots.2. In optimization, raw IMU samples are used directly as residuals.2. In optimization, raw IMU samples are used directly as residuals.3. Each IMU residual compares measured IMU to spline-predicted IMU.3. Each IMU residual compares measured IMU to spline-predicted IMU.4. UWB residuals compare measured ranges/TDOA to spline-predicted tag position.4. UWB residuals compare measured ranges/TDOA to spline-predicted tag position.5. IMU and UWB are fused by optimizing the same spline control points.5. IMU and UWB are fused by optimizing the same spline control points.6. Sliding window prevents the optimizer from growing over the whole dataset.6. Sliding window prevents the optimizer from growing over the whole dataset.
+So, in one sentence:
+SFUISE uses discrete IMU integration only for state/knot prediction, but the actual IMU-UWB fusion is done by a continuous-time sliding-window spline optimizer where raw IMU residuals and UWB range/TDOA residuals jointly constrain the same trajectory.
+
+
+so you mean from the previous known imu data we use that and preintegrate that and as the new received data is comming in we insert that within the optimizer and we find a value so therefore when another uwb or imu data is received we enter that to the algorithm which the optimizer predicted a value and strap it down imu data and spline through the time and compare with that in the optimizer?
+
+
+so you mean from the previous known imu data we use that and preintegrate that and as the new received data is comming in we insert that within the optimizer and we find a value so therefore when another uwb or imu data is received we enter that to the algorithm which the optimizer predicted a value and strap it down imu data and spline through the time and compare with that in the optimizer?
+
+ChatGPT
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+o	
+o	
+o	
+o	
+o	
+o	
+•	
+•	
+•	
+•	
+•	
+
+
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+gpt_on_spline.docx
+Document
+consider this as the reference: and also this github page: https://github.com/KIT-ISAS/SFUISE
+
+
+Thought for 16s
+Got it. I’ll use your uploaded gpt_on_spline.docx as the main reference, especially the discussion about SFUISE using IMU integration for spline-knot prediction and raw IMU/UWB residuals in the sliding-window spline optimizer. 
+I also checked the GitHub repo. SFUISE is described as a continuous-time UWB-inertial state estimation framework using quaternion-based cubic B-splines, sliding-window spline fitting, and supporting both ToA and TDoA UWB fusion. 
+The key reference idea I’ll follow is:
+SFUISE does not mainly fuse UWB with a classical IMU preintegration factor.
+It uses:
+1.	Discrete IMU integration mainly to predict/initialize new spline knots.
+2.	Raw IMU residuals inside the optimizer by comparing IMU measurements to spline-predicted acceleration/angular velocity.
+3.	UWB ToA/TDoA residuals by querying the same continuous-time spline at UWB timestamps.
+4.	Sliding-window optimization so it does not optimize all historical IMU data forever.
+Send me the exact section, math, explanation, paper paragraph, code modification, or diagram you want based on these references.
+
+
+Received app response
+Received app response
+Received app response
+Received app response
+Thought for 2m 41s
+You are almost right, but one important correction:
+In this repo, IMU integration is not used as the final “richer measurement” in the optimizer.
+It is used mainly to predict the next spline knot before optimization. Then the optimizer still uses the downsampled raw IMU measurements and UWB measurements inside the current spline window.
+So the real SFUISE pipeline is:
+new IMU/UWB messages arrive
+        ↓
+callbacks only store them in buffers
+        ↓
+when enough time has passed for the next spline knot
+        ↓
+IMU integration predicts the new knot initial guess
+        ↓
+new knot is added to spline
+        ↓
+optimization runs over the active sliding window
+        ↓
+optimizer uses raw IMU residuals + UWB residuals
+        ↓
+old knots and old measurements are removed
+This is not triggered exactly “every time UWB arrives”. It is mainly triggered when the system can add the next control point / knot.
+________________________________________
+1. When does optimization run?
+The main loop runs at 1000 Hz:
+ros::Rate rate(1000);
+while (ros::ok()) {
+    ros::spinOnce();
+    estimator.run();
+    rate.sleep();
+}
+So the program checks very frequently, but that does not mean it optimizes at every IMU/UWB callback.
+Inside run():
+if (initialization()) {
+    displayControlPoints();
+    optimization();
+    ...
+    if (solver_flag == FULLSIZE)
+        spline_local.removeOneOldState();
+}
+So optimization runs only when initialization() returns true.
+Now the key is inside initialization():
+if (min_time > spline_local.nextMaxTimeNs()) {
+    ...
+    integration(next_knot_TimeNs, q_ini, pos_ini);
+    ...
+    spline_local.addOneStateKnot(q_ini, pos_ini, bias_ini);
+    next_knot_TimeNs += dt_ns;
+    return true;
+}
+So optimization happens when the latest available sensor data has passed the next spline knot time. Then a new knot is created, and after that optimization() is called.
+Mathematically, if the control point interval is
+Δtc=1fc,Δtc=fc1,
+and the next knot time is
+Tn+1=T0+(n+1)Δtc,Tn+1=T0+(n+1)Δtc,
+then optimization is triggered when the available buffered data satisfies roughly
+tlatest data>Tn+1.tlatest data>Tn+1.
+In the config files, control_point_fps: 10, so the nominal knot spacing is:
+Δtc=0.1 s.Δtc=0.1 s.
+For the UTIL config, the IMU is originally 1000 Hz, but imu_sample_coeff: 0.1, so the estimation interface downsamples it to about 100 Hz before SFUISE receives it.
+________________________________________
+2. What happens when IMU or UWB data is received?
+The callbacks do not optimize. They only push data into buffers.
+For IMU:
+void getImuCallback(...)
+{
+    ...
+    ImuData imu(t_ns, gyro, acc);
+    imu_buff.push_back(imu);
+}
+For TDOA:
+TDOAData uwb(...);
+tdoa_buff.push_back(uwb);
+For TOA:
+TOAData uwb(...);
+toa_buff.push_back(uwb);
+So sensor callbacks are only buffer insertion.
+Before this, the EstimationInterface node may downsample IMU/UWB using sampleData(...). It publishes /EstimationInterface/imu_ds, /tdoa_ds, or /toa_ds, and SplineFusion subscribes to these downsampled topics.
+The sampling condition is:
+dt = 1e9 / (coeff * frequency);
+If coeff = 1, all data passes. If coeff < 1, only data separated by that interval is published.
+So for UTIL:
+fIMU,used=0.1×1000=100 Hz.fIMU,used=0.1×1000=100 Hz.
+For ISAS-Walk1:
+fIMU,used=1×84=84 Hz.fIMU,used=1×84=84 Hz.
+That config uses imu_frequency: 84, uwb_frequency: 16, imu_sample_coeff: 1, and control_point_fps: 10.
+________________________________________
+3. When does IMU integration work?
+IMU integration works during new knot creation, before optimization.
+In initialization():
+if (!if_uwb_only) {
+    if (spline_local.numKnots() <= 2) {
+        last_imu_t_ns = bag_start_time;
+    } else {
+        last_imu_t_ns = imu_window.back().time_ns;
+    }
+    integration(next_knot_TimeNs, q_ini, pos_ini);
+}
+...
+spline_local.addOneStateKnot(q_ini, pos_ini, bias_ini);
+So the code uses IMU integration to produce the initial guess:
+(qini,pini)(qini,pini)
+for the next spline knot.
+Inside integration(...), it starts from the current spline state:
+spline_local.itpQuaternion(last_imu_t_ns, &qs0);
+Ps0 = spline_local.itpPosition(last_imu_t_ns);
+Vs0 = spline_local.itpPosition<1>(last_imu_t_ns);
+Then it loops over IMU samples and calls integrateStep(...).
+The integration step is:
+ωˉk=12(ωk−1+ωk)−bgωˉk=21(ωk−1+ωk)−bgRk=Rk−1Rot⁡(δq(ωˉkΔtk))Rk=Rk−1Rot(δq(ωˉkΔtk))ak−1W=Rk−1(ak−1m−ba)−gak−1W=Rk−1(ak−1m−ba)−gakW=Rk(akm−ba)−gakW=Rk(akm−ba)−gaˉkW=12(ak−1W+akW)aˉkW=21(ak−1W+akW)vk=vk−1+ΔtkaˉkWvk=vk−1+ΔtkaˉkWpk=pk−1+Δtkvk−1+12Δtk2aˉkW.pk=pk−1+Δtkvk−1+21Δtk2aˉkW.
+That matches integrateStep(...): midpoint gyro, trapezoidal acceleration, then velocity and position updates.
+Your uploaded reference also correctly summarized this point: the integration is a discrete sample-to-sample propagation, not the final continuous-time optimization residual. 
+________________________________________
+4. Where does optimization work?
+After a new knot is added, optimization() is called.
+Inside optimization():
+if (!if_uwb_only) updateMeasurements(imu_window, imu_buff);
+
+if (if_tdoa) {
+    updateMeasurements(tdoa_window, tdoa_buff);
+} else {
+    updateMeasurements(toa_window, toa_buff);
+}
+
+while (!converged && opt_iter < max_iter) {
+    converged = optimize(opt_iter);
+    opt_iter++;
+}
+So before solving, it updates the active measurement windows.
+updateMeasurements(...) keeps only measurements inside the current spline time window:
+tmin⁡spline≤tm≤tmax⁡spline.tminspline≤tm≤tmaxspline.
+The code uses:
+t_window_l = spline_local.minTimeNs();
+t_window_r = spline_local.maxTimeNs();
+and pushes only measurements in that time interval into the active window. Old buffer data is popped.
+Then optimize(...) creates a Linearizer and adds IMU, TDOA, and TOA residuals into the same system:
+Linearizer lopt(...);
+
+if (!imu_window.empty()) lopt(imu_window);
+if (!tdoa_window.empty()) lopt(tdoa_window);
+if (!toa_window.empty()) lopt(toa_window);
+This is the actual fusion point.
+So the optimizer is not using only the integrated knot prediction. It uses:
+active IMU raw residuals
++ active UWB residuals
++ bias smoothness residuals
+inside the same Hessian/gradient system.
+________________________________________
+5. The optimizer math
+The active optimization variables are approximately:
+X={pi,qi,bi}i=0N∪{g,RUW,tUW}X={pi,qi,bi}i=0N∪{g,RUW,tUW}
+where
+bi=[ba,ibg,i].bi=[ba,ibg,i].
+The spline gives continuous values:
+p(t),p˙(t),p¨(t),R(t),ω(t),ba(t),bg(t).p(t),p˙(t),p¨(t),R(t),ω(t),ba(t),bg(t).
+The SplineState class stores knots, removes old states, and provides itpPosition, itpBias, and itpQuaternion interpolation functions.
+The optimizer solves roughly:
+min⁡X∑k∈I(∥ra,k∥Wa2+∥rω,k∥Wω2)+∑k∈I∥rb,k∥Wb2+∑j∈U∥rUWB,j∥WUWB2.Xmink∈I∑(∥ra,k∥Wa2+∥rω,k∥Wω2)+k∈I∑∥rb,k∥Wb2+j∈U∑∥rUWB,j∥WUWB2.
+It linearizes:
+r(x+δ)≈r(x)+Jδr(x+δ)≈r(x)+Jδ
+and builds:
+H=∑J⊤WJ,b=∑J⊤Wr.H=∑J⊤WJ,b=∑J⊤Wr.
+Then Levenberg-Marquardt solves approximately:
+δ=−(H+λdiag⁡(H))−1b.δ=−(H+λdiag(H))−1b.
+The code forms Hdiag_lambda, solves for inc_full, applies it, recomputes the error, and accepts or rejects the step depending on the LM step quality.
+The increments update:
+spline_local.applyPoseInc(...)
+spline_local.applyBiasInc(...)
+calib_param.gravity = ...
+calib_param.t_nav_uwb += ...
+calib_param.q_nav_uwb *= q_inc
+So optimization changes the spline pose knots, bias knots, gravity, and optionally the UWB-to-navigation transform.
+________________________________________
+6. IMU residual math used inside optimization
+For each IMU sample:
+zkI=(akm,ωkm,tk),zkI=(akm,ωkm,tk),
+the code queries the spline at exactly tktk:
+R(tk),ω(tk),p¨(tk),ba(tk),bg(tk).R(tk),ω(tk),p¨(tk),ba(tk),bg(tk).
+The residual is:
+rω,k=ω(tk)−ωkm+bg(tk)rω,k=ω(tk)−ωkm+bg(tk)ra,k=R(tk)⊤(p¨(tk)+g)−akm+ba(tk).ra,k=R(tk)⊤(p¨(tk)+g)−akm+ba(tk).
+This is exactly in Residuals::imuResidual(...):
+spl->itpQuaternion(time_ns, &q_itp, &rot_vel);
+bias = spl->itpBias(time_ns);
+a_w = spl->itpPosition<2>(time_ns) + g;
+RT = q_itp.inverse().toRotationMatrix();
+acc_res = RT * a_w - *acc + bias.head<3>();
+gyro_res = rot_vel - *gyro + bias.tail<3>();
+So yes: the raw/downsampled IMU measurement is inserted into the optimizer as a residual. It is not replaced by the integrated result.
+But it is weighted and normalized. In the IMU linearizer, the code scales acceleration and gyro inverse variances by w_acc, w_gyro, squares them, and divides by the number of IMU samples:
+Wa∝wa2NIMU,Wω∝wω2NIMU.Wa∝NIMUwa2,Wω∝NIMUwω2.
+This is in the code:
+accel_var_inv *= w_acc;
+gyro_var_inv *= w_gyro;
+accel_var_inv = accel_var_inv.cwiseProduct(accel_var_inv);
+gyro_var_inv = gyro_var_inv.cwiseProduct(gyro_var_inv);
+...
+accel_var_inv /= num_imu;
+gyro_var_inv /= num_imu;
+Then for every IMU measurement, it computes imuResidualJacobian(...), adds the acceleration and gyro error to the objective, and accumulates Hessian/gradient terms.
+The optimizer also adds bias smoothness residuals:
+rba,k=ba(tk+1)−ba(tk),rba,k=ba(tk+1)−ba(tk),rbg,k=bg(tk+1)−bg(tk).rbg,k=bg(tk+1)−bg(tk).
+The code computes b0 = spline->itpBias(...), b1 = spline->itpBias(...), then uses r_ba = b1.head<3>() - b0.head<3>() and r_bg = b1.tail<3>() - b0.tail<3>().
+________________________________________
+7. UWB residual math
+For UWB, the spline is queried at the UWB timestamp, not necessarily at an IMU timestamp.
+The body/tag offset is:
+o.o.
+The tag position in the navigation/world frame is:
+ptagW(t)=R(t)o+p(t).ptagW(t)=R(t)o+p(t).
+The tag position in the UWB frame is:
+ptagU(t)=RUWptagW(t)+tUW.ptagU(t)=RUWptagW(t)+tUW.
+TOA/range residual
+For anchor AiAi:
+rTOA,i(t)=∥ptagU(t)−Ai∥−zTOA,i−di.rTOA,i(t)=ptagU(t)−Ai−zTOA,i−di.
+The code does this in toaResidual(...):
+W_p_tag = q_itp * offset + spl->itpPosition(time_ns);
+diff = R_UW * W_p_tag + t_UW - pos_anchor;
+return diff.norm() - toa - distance_offset;
+TDOA residual
+For anchors Ai,AjAi,Aj:
+rTDOA,ij(t)=∥ptagU(t)−Aj∥−∥ptagU(t)−Ai∥−zTDOA,ij.rTDOA,ij(t)=ptagU(t)−Aj−ptagU(t)−Ai−zTDOA,ij.
+The code does this in tdoaResidual(...):
+p_tag_W = q_itp * offset + spl->itpPosition(time_ns);
+p_tag_U = R_UW * p_tag_W + t_UW;
+return diff_j.norm() - diff_i.norm() - tdoa;
+For UWB weighting, the linearizer scales the residual by:
+wuwbNUWB.NUWBwuwb.
+For TOA, this appears as range_std_inv = 1.0 / sqrt(num_toa) and then residual/Jacobians are multiplied by w_uwb.
+For TDOA, the same idea appears with num_tdoa.
+________________________________________
+8. So is your proposed idea correct?
+Your idea was:
+“At knot selection, we already integrated IMU, so maybe there is no need to insert new raw IMU data into the optimization. The integration is richer, and new noisy IMU data should not enter the optimizer.”
+For this repo, that is not what happens.
+The integration result is only an initial guess:
+old spline state+IMU integration→(qini,pini)old spline state+IMU integration→(qini,pini)
+Then the optimizer still uses the measurement residuals:
+raw/downsampled IMU→ra,rωraw/downsampled IMU→ra,rωUWB→rTOA or rTDOA.UWB→rTOA or rTDOA.
+The uploaded reference says the same: IMU integration is used to initialize/predict new spline knots, while raw IMU samples and UWB residuals jointly constrain the same trajectory in the sliding-window optimizer. 
+Why the integrated result is not enough:
+1.	Integration accumulates bias and noise.
+If ba,bgba,bg are wrong, the integrated pose drifts.
+2.	The integrated pose is only a prediction for the newest knot.
+It does not by itself re-adjust the whole active spline window.
+3.	UWB must correct the same trajectory.
+UWB pulls on p(t)p(t) and R(t)R(t) through range residuals. The raw IMU residuals pull on p¨(t)p¨(t), ω(t)ω(t), and biases. The optimizer needs both to reshape the spline consistently.
+4.	This is not full-rate raw IMU forever.
+It is downsampled by imu_sample_coeff and kept only inside the sliding window.
+So the better interpretation is:
+IMU integration gives a predicted new knot.
+Optimization corrects the active spline using raw/downsampled IMU + UWB residuals.
+Not:
+IMU integration replaces IMU residuals.
+________________________________________
+9. Does optimization happen only when UWB arrives?
+No.
+The code does not say:
+new UWB received → optimize immediately
+It says:
+new enough data exists beyond next knot time → add knot → optimize
+So if IMU data is arriving but UWB is temporarily absent, the system can still add knots and optimize with IMU residuals. If UWB measurements exist in the active window, they are included. If not, optimization is IMU-only for that window.
+That means UWB is not the clock of the optimizer. The spline knot rate is closer to the optimizer clock.
+In the configs:
+fc=10 Hzfc=10 Hz
+so optimization is naturally around new 0.1 s knot creation, subject to enough buffered data.
+________________________________________
+10. The actual algorithm
+A clean version of the repo’s algorithm is:
+while (ROS running) {
+    ros::spinOnce();  // callbacks only fill imu_buff / toa_buff / tdoa_buff
+
+    if (enough data for next spline knot) {
+
+        // 1. Predict next knot
+        if (!uwb_only) {
+            q_ini, p_ini = integrate_imu_from_previous_time_to_next_knot();
+        } else {
+            p_ini = tdoa_multilateration();
+            q_ini = Identity();
+        }
+
+        // 2. Add predicted knot
+        spline.addOneStateKnot(q_ini, p_ini, previous_bias);
+
+        // 3. Select active measurements
+        imu_window  = IMU samples inside spline active time window;
+        uwb_window  = UWB samples inside spline active time window;
+
+        // 4. Nonlinear LM optimization
+        for iter = 1 ... max_iter {
+            build residuals:
+                IMU residuals:
+                    r_gyro = omega_spline(t) - gyro_meas + bias_gyro(t)
+                    r_acc  = R(t)^T (p_ddot(t)+g) - acc_meas + bias_acc(t)
+
+                UWB residuals:
+                    r_toa  = predicted_range - measured_range - offset
+                    or
+                    r_tdoa = predicted_range_difference - measured_tdoa
+
+                bias smoothness residuals:
+                    b(t_{k+1}) - b(t_k)
+
+            linearize all residuals:
+                H = Σ Jᵀ W J
+                b = Σ Jᵀ W r
+
+            solve LM step:
+                dx = -(H + λ diag(H))⁻¹ b
+
+            apply dx to:
+                pose knots
+                bias knots
+                gravity
+                UWB transform
+
+            accept/reject step
+        }
+
+        // 5. Sliding window
+        if (window full) {
+            remove oldest spline knot;
+            remove old measurements;
+        }
+    }
+}
+________________________________________
+11. Final answer to your exact concern
+You are right that using every noisy 1000 Hz IMU sample directly forever would explode the optimizer.
+But SFUISE does not do that. It uses:
+downsampled IMU
++ active sliding window only
++ normalized weights
++ local B-spline support
+However, your criticism is still valid in a design sense: if your IMU is 1000 Hz and your motion bandwidth does not need that, using every IMU sample as a residual is expensive. SFUISE already addresses this partly with imu_sample_coeff. In the UTIL config, it reduces 1000 Hz IMU to about 100 Hz before optimization.
+So the correct conclusion is:
+In SFUISE, integration is for predicting the next spline knot, not for replacing IMU residuals. Optimization runs after new knot creation, not directly at every UWB arrival. The optimizer uses the active-window downsampled raw IMU residuals plus UWB residuals to correct the same continuous-time spline. If you want fewer IMU residuals, you should downsample more or implement a preintegrated factor, but that would be a different design from this repo.
+
+
+Received app response
+Thought for 46s
+You are right to challenge it. A strapped physical position p^(T)p^(T) is not mathematically the same thing as a cubic B-spline control point PiPi. So your doubt is valid.
+What the repo does is a warm-start heuristic, not an exact conversion from physical state to spline control point.
+________________________________________
+1. What the repo actually stores as “knots”
+In SFUISE, a knot contains:
+Ki=(Pi,Qi,Bi)Ki=(Pi,Qi,Bi)
+where:
+Pi=position control pointPi=position control pointQi=orientation control quaternionQi=orientation control quaternionBi=bias control point.Bi=bias control point.
+The code stores these using:
+q_knots.push_back(q);
+t_knots.push_back(pos);
+b_knots.push_back(bias);
+inside addOneStateKnot(...).
+Important: there is no velocity knot in this repo. Velocity is not stored as a separate optimized variable. Velocity is obtained from the derivative of the position spline:
+v(t)=p˙(t).v(t)=p˙(t).
+The code confirms this: position and bias are interpolated by itpEuclidean, and position derivatives come from itpPosition<Derivative>.
+________________________________________
+2. You are right: PiPi is not equal to p(Ti)p(Ti)
+For Euclidean position, the spline does:
+p(t)=c0(u)Pi−2+c1(u)Pi−1+c2(u)Pi+c3(u)Pi+1.p(t)=c0(u)Pi−2+c1(u)Pi−1+c2(u)Pi+c3(u)Pi+1.
+The code literally computes:
+res_out = coeff[0] * cps[0]
+        + coeff[1] * cps[1]
+        + coeff[2] * cps[2]
+        + coeff[3] * cps[3];
+So the physical trajectory point is a weighted mixture of control points, not equal to one control point.
+At a cubic uniform B-spline knot boundary, the typical weights are approximately:
+p(Ti)=16Pi−1+46Pi+16Pi+1.p(Ti)=61Pi−1+64Pi+61Pi+1.
+So:
+p(Ti)≠Pi.p(Ti)=Pi.
+Therefore, your statement is correct:
+p^strap(Ti)p^strap(Ti)
+is a physical state estimate, while
+PiPi
+is a spline control parameter.
+They are not the same object.
+________________________________________
+3. So why does the repo use strapped pp as the new control point?
+Because it is using a rough initialization, not an exact one.
+The code does:
+integration(next_knot_TimeNs, q_ini, pos_ini);
+spline_local.addOneStateKnot(q_ini, pos_ini, bias_ini);
+So the strapdown output pos_ini and q_ini are directly inserted as the new control point values.
+Mathematically, this is not exact. It says:
+Pnewinit←p^strap(Tnew)Pnewinit←p^strap(Tnew)
+even though the correct relation is more like:
+p(Tnew)=∑jcjPj.p(Tnew)=j∑cjPj.
+So yes, this is an approximation.
+The reason it can still help is that for a dense spline, for example control_point_fps = 10, the control points are close to the physical trajectory if the motion is smooth. In the UTIL config, the knot rate is 10 Hz, so:
+Δtc=0.1s.Δtc=0.1s.
+For smooth motion, if control points are initialized near the trajectory samples, then the spline value is also near the trajectory. The approximation error is roughly related to curvature/acceleration and knot spacing:
+pspline(Ti)−Pi≈O(Δtc2p¨).pspline(Ti)−Pi≈O(Δtc2p¨).
+So with small ΔtcΔtc, using physical position as a control point can be “good enough” as an initial guess.
+But you are right: it is not theoretically exact.
+________________________________________
+4. What would the more exact initialization be?
+Suppose after strapdown you have a desired physical position:
+p^(Tnew).p^(Tnew).
+If the new control point is PnewPnew, and previous nearby control points are known, then instead of setting:
+Pnewinit=p^(Tnew),Pnewinit=p^(Tnew),
+you could solve the spline equation.
+For a cubic B-spline boundary relation like:
+p^(Tnew)=16Pnew−2+46Pnew−1+16Pnew,p^(Tnew)=61Pnew−2+64Pnew−1+61Pnew,
+the better initialization would be:
+Pnewinit=6p^(Tnew)−Pnew−2−4Pnew−1.Pnewinit=6p^(Tnew)−Pnew−2−4Pnew−1.
+That would make the spline pass closer to the strapped physical position at the desired time.
+This repo does not do that. It simply inserts the strapped position as the new control point.
+So your criticism is valid: there is a mismatch between physical strapdown state and abstract spline control point.
+________________________________________
+5. What about velocity?
+This is even more important.
+Strapdown integration computes:
+p^(T),v^(T),R^(T).p^(T),v^(T),R^(T).
+But the repo only stores:
+Pi,Qi,Bi.Pi,Qi,Bi.
+It does not store a velocity knot. In integration(...), it computes velocity internally:
+Vs0 = spline_local.itpPosition<1>(last_imu_t_ns);
+and propagates it, but at the end only outputs:
+qs = Eigen::Quaterniond(Rs0);
+Ps = Ps0;
+The propagated velocity is not inserted as a new spline variable.
+So the strapdown velocity helps only during propagation of pp. It does not directly initialize a velocity control point, because no such control point exists.
+If one wanted a better initializer, one could use both:
+p^(T),v^(T)p^(T),v^(T)
+to solve for one or more future control points so that the spline value and derivative match:
+pspline(T)=p^(T),pspline(T)=p^(T),p˙spline(T)=v^(T).p˙spline(T)=v^(T).
+But SFUISE does not do this.
+________________________________________
+6. What about rotation RR?
+Same idea.
+The quaternion spline does not simply say:
+R(Ti)=Qi.R(Ti)=Qi.
+It uses cumulative quaternion B-spline interpolation. The code computes relative rotations:
+q_delta[0] = cps[0].inverse() * cps[1];
+q_delta[1] = cps[1].inverse() * cps[2];
+q_delta[2] = cps[2].inverse() * cps[3];
+then scales them by spline coefficients and multiplies exponentials.
+So:
+QiQi
+is not exactly the physical orientation at time TiTi. It is an orientation control point.
+The repo still initializes:
+Qnewinit←R^strap(Tnew)Qnewinit←R^strap(Tnew)
+as a warm start. Again: helpful, but not exact.
+________________________________________
+7. Why it still helps the optimizer
+Even though the strapped value is not the exact control point, it gives the new control point a value in the correct neighborhood.
+Without IMU integration, the repo would have to guess the new control point by extrapolation:
+qs = spline_local.extrapolateOrtKnot(1);
+Ps = spline_local.extrapolatePosKnot(1);
+This is the fallback when no IMU interval is available.
+So the choice is:
+bad option:
+guess new control point only from previous spline geometry
+
+better option:
+use IMU strapdown to place the new control point near the expected motion
+It is not perfect, but it is usually closer than naive extrapolation.
+Then the optimizer corrects it.
+The optimizer applies increments directly to the control points:
+t_knots[i] += inc.head<3>();
+q_knots[i] *= q_inc;
+b_knots[i] += inc;
+So even if the inserted control point is not exact, the optimizer can move it.
+________________________________________
+8. The important conclusion
+Your intuition is correct:
+p^strap(T)≠Pcontrol.p^strap(T)=Pcontrol.
+So using strapped pp directly as a control point is not mathematically clean.
+The accurate statement is:
+SFUISE uses the strapped pose as a heuristic warm start for the next spline control point. It does not compute the exact B-spline control point that would reproduce the strapped pose/velocity at the knot time.
+That means your sentence:
+“I’m sure the strapped pp is not good at all for start point for control point PP.”
+I would modify it to:
+It is not exact and can be poor if the knot spacing is large, the motion is aggressive, or the spline curvature is high. But with dense knots and smooth motion, the control point is close enough to the physical trajectory that the strapped pose is usually a usable warm start.
+________________________________________
+9. Best mathematical version
+A better initializer would be:
+Given strapdown estimates:
+p^(Tnew),v^(Tnew),R^(Tnew),ω^(Tnew),p^(Tnew),v^(Tnew),R^(Tnew),ω^(Tnew),
+solve for new control point(s):
+Pnew,QnewPnew,Qnew
+such that:
+pspline(Tnew)≈p^(Tnew),pspline(Tnew)≈p^(Tnew),p˙spline(Tnew)≈v^(Tnew),p˙spline(Tnew)≈v^(Tnew),Rspline(Tnew)≈R^(Tnew),Rspline(Tnew)≈R^(Tnew),ωspline(Tnew)≈ω^(Tnew).ωspline(Tnew)≈ω^(Tnew).
+For position, this could be done by solving a small linear system involving the B-spline basis coefficients.
+For rotation, it is harder because the quaternion spline is nonlinear, but one could solve a small local nonlinear problem or use a Lie-algebra approximation.
+SFUISE does not do this. It uses:
+Pnewinit=p^strap(Tnew),Pnewinit=p^strap(Tnew),Qnewinit=R^strap(Tnew).Qnewinit=R^strap(Tnew).
+That is a practical shortcut.
+________________________________________
+10. Final answer
+You are not wrong. The strapped physical p,v,Rp,v,R are not the same as spline control point values.
+In SFUISE:
+strapdown p/R → directly assigned to new spline control point
+is a heuristic initialization.
+It helps only because:
+dense knots + smooth motion → control points lie near the physical trajectory
+but it is not exact.
+A more rigorous method would convert the strapped physical state into control-point values by solving the spline interpolation equations. SFUISE does not do that; it relies on the later optimizer to correct the control points using raw IMU and UWB residuals.
+
+
+ 
+ 
+with respect to what you say and the wikipedia of bspline I think what you wanna do is to insert the new control point in a way we have the actual value of the p and the 3 consequtive control points so using this and in the ti+1 (meaning the end point of that spline) normalized t is one so the terms remain based on wikipedia is 1/6(b1 + 4b2 + b3) if we put t=1 ... is it correct? btw tell me how does P1 and P2 is solved?
+
+
+Thought for 1m 1s
+Yes, your understanding of the B-spline endpoint equation is correct.
+For one cubic B-spline segment using four B-spline control points:
+b0,b1,b2,b3,b0,b1,b2,b3,
+the curve is:
+C(u)=B0(u)b0+B1(u)b1+B2(u)b2+B3(u)b3,u∈[0,1].C(u)=B0(u)b0+B1(u)b1+B2(u)b2+B3(u)b3,u∈[0,1].
+At the end of this segment:
+u=1,u=1,
+the basis values are:
+B0(1)=0,B1(1)=16,B2(1)=46,B3(1)=16.B0(1)=0,B1(1)=61,B2(1)=64,B3(1)=61.
+So:
+C(1)=16b1+46b2+16b3.C(1)=61b1+64b2+61b3.
+Therefore, if the strapdown gives a desired physical endpoint:
+p^(Ti+1),p^(Ti+1),
+and if b1,b2b1,b2 are already known, then the better new B-spline control point should be:
+b3=6p^(Ti+1)−b1−4b2.b3=6p^(Ti+1)−b1−4b2.
+So yes, this is the more mathematically correct version.
+In my previous notation, I should have written it more carefully as:
+Pnewinit=6p^(Tnew)−Pn−2−4Pn−1.Pnewinit=6p^(Tnew)−Pn−2−4Pn−1.
+That corresponds to:
+b1=Pn−2,b2=Pn−1,b3=Pn=Pnew.b1=Pn−2,b2=Pn−1,b3=Pn=Pnew.
+The SFUISE code does not do this conversion. It directly inserts the strapdown position into addOneStateKnot(...), where the value is pushed into t_knots.
+________________________________________
+How this matches the repo spline
+For Euclidean position, the repo evaluates the spline like this:
+res_out = coeff[0] * cps[0]
+        + coeff[1] * cps[1]
+        + coeff[2] * cps[2]
+        + coeff[3] * cps[3];
+So yes, the physical position is a weighted combination of four control points, not equal to one control point.
+That means the more correct initialization should use the inverse endpoint equation:
+Pn=6p^(Tn)−Pn−2−4Pn−1.Pn=6p^(Tn)−Pn−2−4Pn−1.
+This is better than:
+Pn=p^(Tn).Pn=p^(Tn).
+So your criticism is valid.
+________________________________________
+What about P1P1 and P2P2 in the Wikipedia image?
+Be careful: in the Wikipedia conversion, P0,P1,P2,P3P0,P1,P2,P3 are Bezier control points, not B-spline control points.
+The B-spline control points are:
+b0,b1,b2,b3.b0,b1,b2,b3.
+The equivalent cubic Bezier curve has control points:
+P0,P1,P2,P3.P0,P1,P2,P3.
+They are not solved by optimization. They are obtained by algebraic conversion.
+The Bezier form is:
+C(u)=(1−u)3P0+3(1−u)2uP1+3(1−u)u2P2+u3P3.C(u)=(1−u)3P0+3(1−u)2uP1+3(1−u)u2P2+u3P3.
+The B-spline form is:
+C(u)=B0(u)b0+B1(u)b1+B2(u)b2+B3(u)b3.C(u)=B0(u)b0+B1(u)b1+B2(u)b2+B3(u)b3.
+When you equate the two polynomial forms, you get:
+P0=16(b0+4b1+b2),P0=61(b0+4b1+b2),P1=13(2b1+b2),P1=31(2b1+b2),P2=13(b1+2b2),P2=31(b1+2b2),P3=16(b1+4b2+b3).P3=61(b1+4b2+b3).
+A clearer way to see P1P1 and P2P2 is through endpoint derivatives.
+For the B-spline segment:
+C(0)=16(b0+4b1+b2),C(0)=61(b0+4b1+b2),C(1)=16(b1+4b2+b3).C(1)=61(b1+4b2+b3).
+The derivatives are:
+C′(0)=12(b2−b0),C′(0)=21(b2−b0),C′(1)=12(b3−b1).C′(1)=21(b3−b1).
+For a cubic Bezier curve:
+C′(0)=3(P1−P0),C′(0)=3(P1−P0),C′(1)=3(P3−P2).C′(1)=3(P3−P2).
+So:
+P1=P0+13C′(0)P1=P0+31C′(0)P1=16(b0+4b1+b2)+16(b2−b0)P1=61(b0+4b1+b2)+61(b2−b0)P1=16(4b1+2b2)=13(2b1+b2).P1=61(4b1+2b2)=31(2b1+b2).
+And:
+P2=P3−13C′(1)P2=P3−31C′(1)P2=16(b1+4b2+b3)−16(b3−b1)P2=61(b1+4b2+b3)−61(b3−b1)P2=16(2b1+4b2)=13(b1+2b2).P2=61(2b1+4b2)=31(b1+2b2).
+So P1P1 and P2P2 are just the middle Bezier control points equivalent to the B-spline segment.
+They are not the same as the SFUISE spline knots.
+________________________________________
+If we want to initialize the new B-spline control point correctly
+Suppose the latest valid segment uses:
+b0=Pn−3,b1=Pn−2,b2=Pn−1,b3=Pn.b0=Pn−3,b1=Pn−2,b2=Pn−1,b3=Pn.
+The strapdown gives:
+p^(Tn).p^(Tn).
+At the end of the segment:
+p^(Tn)=16Pn−2+46Pn−1+16Pn.p^(Tn)=61Pn−2+64Pn−1+61Pn.
+Then:
+Pn=6p^(Tn)−Pn−2−4Pn−1.Pn=6p^(Tn)−Pn−2−4Pn−1.
+This is the position-only exact endpoint initialization.
+________________________________________
+What if we also want to use strapped velocity?
+For the same segment, the endpoint velocity is:
+p˙(Tn)=Pn−Pn−22Δt.p˙(Tn)=2ΔtPn−Pn−2.
+So if strapdown also gives:
+v^(Tn),v^(Tn),
+then velocity would suggest:
+Pn=Pn−2+2Δtv^(Tn).Pn=Pn−2+2Δtv^(Tn).
+Now you see the problem:
+Position matching gives:
+Pn=6p^(Tn)−Pn−2−4Pn−1.Pn=6p^(Tn)−Pn−2−4Pn−1.
+Velocity matching gives:
+Pn=Pn−2+2Δtv^(Tn).Pn=Pn−2+2Δtv^(Tn).
+These two are not always equal.
+So with only one new control point, you cannot generally force both:
+p(Tn)=p^(Tn)p(Tn)=p^(Tn)
+and:
+p˙(Tn)=v^(Tn)p˙(Tn)=v^(Tn)
+unless the previous control points and strapdown state are already perfectly consistent.
+A practical better initializer would solve a small least-squares problem:
+min⁡Pn∥16Pn−2+46Pn−1+16Pn−p^(Tn)∥2+λ∥Pn−Pn−22Δt−v^(Tn)∥2.Pnmin61Pn−2+64Pn−1+61Pn−p^(Tn)2+λ2ΔtPn−Pn−2−v^(Tn)2.
+This uses both strapped position and velocity.
+SFUISE does not do this. It simply uses the strapdown position as the new control-point value.
+________________________________________
+For rotation, the same issue exists
+For orientation, the mismatch is even stronger.
+The repo uses a cumulative quaternion B-spline. It computes relative quaternion increments:
+q_delta[0] = cps[0].inverse() * cps[1];
+q_delta[1] = cps[1].inverse() * cps[2];
+q_delta[2] = cps[2].inverse() * cps[3];
+then applies log/exp scaling to interpolate the physical quaternion.
+So:
+Qn≠R(Tn)Qn=R(Tn)
+in general.
+A rigorous rotation initializer would solve:
+Rspline(Tn;Qn−3,Qn−2,Qn−1,Qn)=R^(Tn)Rspline(Tn;Qn−3,Qn−2,Qn−1,Qn)=R^(Tn)
+for QnQn, probably in Lie algebra. SFUISE does not do that. It directly sets:
+Qninit=R^strap(Tn).Qninit=R^strap(Tn).
+Again, this is a heuristic warm start.
+________________________________________
+Final answer
+Yes, your equation is correct:
+C(1)=16(b1+4b2+b3).C(1)=61(b1+4b2+b3).
+So if b3b3 is the new B-spline control point, the better position initialization is:
+b3=6p^(Tnew)−b1−4b2.b3=6p^(Tnew)−b1−4b2.
+And P1,P2P1,P2 in the Wikipedia image are Bezier control points, derived by matching the B-spline polynomial and Bezier polynomial:
+P1=13(2b1+b2),P2=13(b1+2b2).P1=31(2b1+b2),P2=31(b1+2b2).
+Your main point is correct: directly assigning strapped pp to a B-spline control point is not mathematically exact. A more rigorous initializer would invert the B-spline endpoint equation, and optionally include velocity through a small least-squares solve.
+
+
+I know what start and what end is but I don't get the intuition of these two P1 and P2 points and also tell me how does this initial value work in the cost function or solver and tell me does your initializer gauranty better and faster and more robust solving even in faster and more agile motions?
+
+
+Thought for 23s
+Yes, your intuition about the endpoint is right. But the P1,P2P1,P2 in the Wikipedia image are not SFUISE knots and not B-spline control points. They are Bezier handle points for one cubic segment.
+Use this naming:
+b0,b1,b2,b3b0,b1,b2,b3
+are the B-spline control points.
+P0,P1,P2,P3P0,P1,P2,P3
+are the equivalent Bezier control points for that one segment.
+________________________________________
+1. Intuition of P1P1 and P2P2
+For a cubic Bezier curve:
+C(u)=(1−u)3P0+3(1−u)2uP1+3(1−u)u2P2+u3P3.C(u)=(1−u)3P0+3(1−u)2uP1+3(1−u)u2P2+u3P3.
+Here:
+P0=C(0)P0=C(0)P3=C(1)P3=C(1)
+so P0P0 and P3P3 are the actual segment start and end points.
+But P1P1 and P2P2 are usually not points on the curve. They are tangent handles.
+The derivative of a Bezier curve is:
+C′(0)=3(P1−P0)C′(0)=3(P1−P0)C′(1)=3(P3−P2).C′(1)=3(P3−P2).
+So:
+P1P1
+controls how the curve leaves the start point.
+P2P2
+controls how the curve arrives at the end point.
+A visual intuition:
+P1 pulls the curve out of P0.
+P2 pulls the curve into P3.
+If P1P1 is far from P0P0, the curve leaves P0P0 faster/stronger.
+If P2P2 is far from P3P3, the curve enters P3P3 faster/stronger.
+So P1,P2P1,P2 are not “extra physical states.” They encode the velocity/tangent behavior of that segment.
+________________________________________
+2. Why Wikipedia gives those formulas
+For the B-spline segment:
+C(0)=16(b0+4b1+b2)C(0)=61(b0+4b1+b2)C(1)=16(b1+4b2+b3)C(1)=61(b1+4b2+b3)
+and the endpoint derivatives are:
+C′(0)=12(b2−b0)C′(0)=21(b2−b0)C′(1)=12(b3−b1).C′(1)=21(b3−b1).
+For the equivalent Bezier segment:
+C′(0)=3(P1−P0)C′(0)=3(P1−P0)C′(1)=3(P3−P2).C′(1)=3(P3−P2).
+Therefore:
+P1=P0+13C′(0)P1=P0+31C′(0)P1=16(b0+4b1+b2)+16(b2−b0)P1=61(b0+4b1+b2)+61(b2−b0)P1=13(2b1+b2).P1=31(2b1+b2).
+And:
+P2=P3−13C′(1)P2=P3−31C′(1)P2=16(b1+4b2+b3)−16(b3−b1)P2=61(b1+4b2+b3)−61(b3−b1)P2=13(b1+2b2).P2=31(b1+2b2).
+So the middle Bezier points are just a way to represent the same B-spline segment with Bezier handles.
+They are not separately optimized in SFUISE.
+________________________________________
+3. How the initial value affects the solver
+In SFUISE, the optimizer variable is roughly:
+X={Pi,Qi,Bi}i=0NX={Pi,Qi,Bi}i=0N
+where PiPi are position spline control points, QiQi are quaternion control points, and BiBi are bias control points.
+For every IMU sample, the code evaluates the current spline:
+p(t),p¨(t),R(t),ω(t),b(t)p(t),p¨(t),R(t),ω(t),b(t)
+and forms the IMU residual:
+rω,k=ω(tk)−ωkm+bg(tk)rω,k=ω(tk)−ωkm+bg(tk)ra,k=R(tk)T(p¨(tk)+g)−akm+ba(tk).ra,k=R(tk)T(p¨(tk)+g)−akm+ba(tk).
+That is exactly what Residuals::imuResidual(...) does: it interpolates quaternion/angular velocity, interpolates bias, gets spline acceleration with itpPosition<2>, and compares with the raw IMU measurement.
+Then the solver linearizes around the current initial estimate:
+r(X+δX)≈r(X)+JδX.r(X+δX)≈r(X)+JδX.
+It solves:
+δX=−(H+λdiag⁡(H))−1b.δX=−(H+λdiag(H))−1b.
+The code builds the linearizer, adds IMU/UWB residuals, solves an LM increment, applies it, checks whether the error improved, and accepts or rejects the step.
+The important point:
+The initial value is not a cost term.
+It is just the first value of XX:
+X(0).X(0).
+Then residuals are evaluated at that X(0)X(0).
+So if you initialize a new control point badly, the first residuals are bad:
+r(X(0)) large.r(X(0)) large.
+If you initialize it well, residuals are smaller:
+r(X(0)) smaller.r(X(0)) smaller.
+Then the solver usually needs fewer or safer updates.
+The code updates control points directly:
+Pi←Pi+δPiPi←Pi+δPiQi←Qi⊗exp⁡(δθi)Qi←Qi⊗exp(δθi)Bi←Bi+δBi.Bi←Bi+δBi.
+This is implemented by applyPoseInc(...), applyBiasInc(...), and applyIncFull(...).
+________________________________________
+4. About my proposed initializer
+The position-only endpoint initializer was:
+Pninit=6p^(Tn)−Pn−2−4Pn−1.Pninit=6p^(Tn)−Pn−2−4Pn−1.
+This comes from:
+p^(Tn)=16Pn−2+46Pn−1+16Pn.p^(Tn)=61Pn−2+64Pn−1+61Pn.
+This initializer forces the spline endpoint to match the strapped physical position, assuming the indexing matches that endpoint segment.
+Compared with SFUISE’s direct method:
+Pninit=p^(Tn),Pninit=p^(Tn),
+this is more mathematically consistent for the position endpoint.
+But it does not guarantee better, faster, or more robust solving in all cases.
+________________________________________
+5. Why it does not guarantee better performance
+Reason 1: It only matches position, not velocity
+Strapdown also gives velocity:
+v^(Tn).v^(Tn).
+For a cubic B-spline endpoint:
+p˙(Tn)=Pn−Pn−22Δt.p˙(Tn)=2ΔtPn−Pn−2.
+Matching velocity would suggest:
+Pn=Pn−2+2Δtv^(Tn).Pn=Pn−2+2Δtv^(Tn).
+But matching position suggests:
+Pn=6p^(Tn)−Pn−2−4Pn−1.Pn=6p^(Tn)−Pn−2−4Pn−1.
+These two are generally not equal.
+So with only one new control point, you usually cannot satisfy both:
+p(Tn)=p^(Tn)p(Tn)=p^(Tn)
+and:
+p˙(Tn)=v^(Tn).p˙(Tn)=v^(Tn).
+For fast/agile motion, velocity and acceleration consistency matter a lot. A position-only initializer may make endpoint position good but derivative behavior bad.
+________________________________________
+Reason 2: The formula can amplify noise
+If strapdown position has error:
+p^(Tn)=p(Tn)+e,p^(Tn)=p(Tn)+e,
+then:
+Pninit=6p^(Tn)−Pn−2−4Pn−1Pninit=6p^(Tn)−Pn−2−4Pn−1
+contains:
+6e.6e.
+So the control-point error can be six times the strapped position error.
+The spline endpoint error becomes ee, but the control polygon may become aggressive or oscillatory.
+For noisy strapdown, high bias, or poor gravity estimate, this can hurt.
+________________________________________
+Reason 3: Agile motion needs curvature consistency
+In agile motion, the curve has high acceleration and possibly high jerk.
+A cubic B-spline segment is controlled not only by endpoint position, but by the local pattern of several control points. If you force only the endpoint position, the second derivative may become unrealistic.
+The IMU cost uses:
+p¨(t)p¨(t)
+directly in the accelerometer residual. So a bad control-point pattern can create a bad initial acceleration curve, even if the endpoint position looks good.
+The repo computes the physical position/derivatives from weighted control points using itpEuclidean(...); the same control points generate position, velocity, and acceleration through derivative order.
+________________________________________
+Reason 4: Orientation is nonlinear
+For rotation, a similar endpoint inversion is not simple.
+SFUISE uses cumulative quaternion B-spline interpolation, using relative rotations:
+Q0−1Q1,Q1−1Q2,Q2−1Q3Q0−1Q1,Q1−1Q2,Q2−1Q3
+then log/exp scaling. The code does this in itpQuaternion(...).
+So even if position is initialized better, orientation may still be inconsistent with gyro residuals.
+For agile rotation, this matters a lot.
+________________________________________
+6. A better initializer would be a local least-squares initializer
+A better method would not force only position. It would use position, velocity, maybe acceleration, and maybe a smoothness prior.
+For position only, with one new control point PnPn, you could solve:
+min⁡Pnwp∥16Pn−2+46Pn−1+16Pn−p^(Tn)∥2+wv∥Pn−Pn−22Δt−v^(Tn)∥2+ws∥Pn−Pnextrap∥2.Pnminwp61Pn−2+64Pn−1+61Pn−p^(Tn)2+wv2ΔtPn−Pn−2−v^(Tn)2+wsPn−Pnextrap2.
+Here:
+PnextrapPnextrap
+could be a smooth extrapolation from previous control points.
+This initializer balances:
+position matching
+velocity matching
+smoothness
+trust in strapdown
+That is much safer than the hard formula:
+Pn=6p^−Pn−2−4Pn−1.Pn=6p^−Pn−2−4Pn−1.
+For agile motion, you may also need to initialize more than one future control point, not just one.
+________________________________________
+7. Does my initializer guarantee better/faster/more robust solving?
+No.
+It can be better when:
+strapdown position is reliable,
+motion is smooth,
+knot rate is high,
+previous control points are already consistent,
+and endpoint position matching matters more than derivative matching.
+It can be worse when:
+strapdown is biased/noisy,
+motion is agile,
+velocity/acceleration consistency is more important,
+UWB has outliers,
+or the formula creates a large jump in the control polygon.
+So the accurate statement is:
+The endpoint-inversion initializer is more mathematically consistent for matching the physical position at the spline endpoint, but it does not guarantee faster or more robust optimization. For agile motion, a weighted local least-squares initializer using position, velocity, and smoothness is safer.
+________________________________________
+8. Why SFUISE may choose the simple initializer
+The repo inserts the integrated pose directly as the new knot:
+integration(next_knot_TimeNs, q_ini, pos_ini);
+spline_local.addOneStateKnot(q_ini, pos_ini, bias_ini);
+This is not exact B-spline inversion, but it is simple and stable. It avoids multiplying strapdown position error by 6. The optimizer then corrects the active spline using raw IMU and UWB residuals.
+So the authors likely used the direct strapped pose as a practical warm start, not as a mathematically exact control-point solution.
+
+
+
+ChatGPT
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+o	
+o	
+o	
+o	
+o	
+o	
+•	
+•	
+•	
+•	
+•	
+
+
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+•	
+gpt_on_spline.docx
+Document
+consider this conversation as your prior
+
+
+Thought for 10s
+Got it. I’ll treat the uploaded conversation as prior context for this chat.
+The prior discussion is mainly about SFUISE, where:
+•	IMU integration is used mainly for propagating / initializing the next spline knot.
+•	The actual optimizer uses raw IMU residuals, not classical preintegrated IMU factors.
+•	UWB TOA/TDOA measurements are fused by querying the same continuous-time spline at UWB timestamps.
+•	IMU and UWB fuse because they constrain the same spline control points inside a sliding-window optimizer.
+•	The key confusion was whether IMU is preintegrated before optimization; the conclusion was: integration is for prediction/initial guess, while optimization uses raw IMU residuals plus UWB residuals together. 
+
+
+Johnson_24.pdf
+PDF
+Li_2023.pdf
+PDF
+and also this link and this papers might be very helpful: https://github.com/KIT-ISAS/SFUISE/
+
+
+Thought for 14s
+Yes, these are very helpful. I’ll treat them as part of the prior context.
+For future answers about SFUISE / continuous-time UWB–IMU fusion, I’ll use:
+1.	Li et al. 2023 — Continuous-Time Ultra-Wideband-Inertial Fusion
+This is the main SFUISE paper. It defines the system as a sliding-window continuous-time spline fusion method using quaternion-based cubic cumulative B-splines, with raw UWB and IMU residuals fitted at their original timestamps. It also gives the UWB residual, IMU accelerometer/gyroscope residuals, bias residual, online calibration, and implementation details. 
+2.	SFUISE GitHub repository
+I’ll use this as the implementation reference for how the paper is actually coded, especially for knot handling, sliding window logic, residual construction, and configuration.
+3.	Johnson et al. 2024 — GP vs Spline Continuous-Time Trajectory Estimation
+This is useful for the broader theoretical explanation: how continuous-time trajectory estimation works, why splines and Gaussian processes can be compared, how motion priors differ from measurement residuals, and why spline order affects differentiability and computation. 
+So the working understanding is:
+SFUISE is not a classical IMU-preintegration factor graph.
+It uses a continuous-time spline trajectory. UWB and IMU measurements are both converted into residuals at their raw timestamps. The optimizer adjusts spline knots so the same continuous trajectory explains both sensors. IMU integration may appear in prediction or initialization logic, but the actual fusion is done by spline fitting with raw IMU and UWB residuals.
+
+
+Thought for 1m 4s
+Yes — for a GTSAM implementation of SFUISE on UTIL, the clean answer is:
+Use IMU integration only to initialize / predict new spline knots. Do not use that integration as the main IMU factor if you want to stay faithful to SFUISE.
+The actual factor graph should still use continuous-time spline IMU residuals evaluated at IMU timestamps, possibly downsampled.
+SFUISE itself uses cubic cumulative B-splines over a sliding window, and the paper explicitly frames the state as continuous over time with quaternion, position, and IMU bias knots. The UTIL benchmark uses IMU at 1000 Hz, TDoA UWB at 200–500 Hz, and SFUISE uses a 100-knot sliding window at 10 Hz.   The GitHub repo also describes SFUISE as a ROS continuous-time UWB–inertial estimator based on sliding-window spline fusion. 
+1. What your GTSAM graph should represent
+Do not create a node for every IMU measurement.
+Create nodes only for spline knots:
+Xi=(qi,  pi,  bi)Xi=(qi,pi,bi)
+where
+qi∈S3,pi∈R3,bi=[ba,ibg,i]∈R6qi∈S3,pi∈R3,bi=[ba,ibg,i]∈R6
+So in GTSAM, one knot can be stored as separate keys:
+Qi,  Pi,  BiQi,Pi,Bi
+or as one custom manifold variable. For implementation simplicity, use separate keys first:
+Symbol('q', i)  // Rot3
+Symbol('p', i)  // Point3 / Vector3
+Symbol('b', i)  // Vector6
+For cubic cumulative B-splines, any measurement at time t∈[ti,ti+1)t∈[ti,ti+1) depends on four neighboring knots:
+Xi−2,Xi−1,Xi,Xi+1Xi−2,Xi−1,Xi,Xi+1
+This is exactly the graph idea in Johnson’s spline factor graph: measurements are not states; they are factors connected to the few control points needed to interpolate the state at that timestamp. Johnson emphasizes that splines keep the number of optimization parameters bounded while still allowing asynchronous high-frequency measurements.  
+2. Cubic spline interpolation math
+For position:
+p(t)=pi−2+∑j=13λj(u)Δpjp(t)=pi−2+j=1∑3λj(u)Δpj
+where
+u=t−titi+1−tiu=ti+1−tit−ti
+and
+Δpj=pi+j−2−pi+j−3Δpj=pi+j−2−pi+j−3
+The basis is:
+[λ1(u)λ2(u)λ3(u)]=16[53−31133−20001][1uu2u3]λ1(u)λ2(u)λ3(u)=61510330−3301−211uu2u3
+Then:
+p˙(t)=∑j=13λ˙j(u)Δpjp˙(t)=j=1∑3λ˙j(u)Δpjp¨(t)=∑j=13λ¨j(u)Δpjp¨(t)=j=1∑3λ¨j(u)Δpj
+Li’s paper uses this exact cubic cumulative B-spline form for position and bias, and extends it to quaternion orientation. 
+For orientation:
+q(t)=qi−2⊗∏j=13Exp⁡1(λj(u)Δqj)q(t)=qi−2⊗j=1∏3Exp1(λj(u)Δqj)
+where
+Δqj=Log⁡1(qi+j−3−1⊗qi+j−2)Δqj=Log1(qi+j−3−1⊗qi+j−2)
+Bias is treated like position:
+b(t)=bi−2+∑j=13λj(u)Δbjb(t)=bi−2+j=1∑3λj(u)Δbj
+3. IMU residual factor
+For every selected IMU sample at time tktk, evaluate the spline at that exact timestamp:
+q(tk),p¨(tk),ω(tk),ba(tk),bg(tk)q(tk),p¨(tk),ω(tk),ba(tk),bg(tk)
+The accelerometer residual is:
+ra,k=R(tk)⊤(p¨(tk)+g)+ba(tk)−a^kra,k=R(tk)⊤(p¨(tk)+g)+ba(tk)−a^k
+The gyroscope residual is:
+rg,k=ω(tk)+bg(tk)−ω^krg,k=ω(tk)+bg(tk)−ω^k
+A bias smoothness residual can be:
+rb,k=b(tk+1)−b(tk)rb,k=b(tk+1)−b(tk)
+So the full IMU factor residual is:
+rIMU,k=[ra,krg,krb,k]rIMU,k=ra,krg,krb,k
+This is the important part: this is not GTSAM’s normal PreintegratedImuFactor.
+This is a custom continuous-time spline factor. Li’s paper defines exactly this form: accelerometer residual from interpolated spline acceleration plus gravity, gyroscope residual from interpolated angular velocity, and a bias residual from consecutive bias interpolations. 
+4. UWB factor
+For ToA range:
+ptagW(t)=R(t)νtagI+p(t)ptagW(t)=R(t)νtagI+p(t)
+Transform it into the UWB frame:
+ptagU(t)=TWUptagW(t)ptagU(t)=TWUptagW(t)
+Then the range residual is:
+rToA,k=∥ptagU(tk)−amU∥−d^krToA,k=ptagU(tk)−amU−d^k
+For TDoA, use a distance difference:
+rTDoA,k=(∥ptagU(tk)−amU∥−∥ptagU(tk)−anU∥)−d^mn,krTDoA,k=(ptagU(tk)−amU−ptagU(tk)−anU)−d^mn,k
+where amU,anUamU,anU are anchor positions in the UWB frame.
+For UTIL, you mainly need the TDoA form, because the public UTIL benchmark in the SFUISE paper uses TDoA UWB data. 
+5. Where IMU integration enters
+Use discrete IMU integration only for initializing the next knot, not as the main fusion factor.
+Suppose your current last knot time is titi, and the next knot should be at
+ti+1=ti+0.1sti+1=ti+0.1s
+because SFUISE uses 10 Hz knots.
+You can propagate from the previous spline estimate:
+Ri,pi,vi=p˙(ti)Ri,pi,vi=p˙(ti)
+using IMU samples between titi and ti+1ti+1.
+A simple discrete strapdown step is:
+ωkunbias=12(ω^k−1+ω^k)−bgωkunbias=21(ω^k−1+ω^k)−bgRk+1=RkExp⁡(ωkunbiasΔt)Rk+1=RkExp(ωkunbiasΔt)akW=Rk(a^k−1−ba)−gakW=Rk(a^k−1−ba)−gak+1W=Rk+1(a^k−ba)−gak+1W=Rk+1(a^k−ba)−gaˉW=12(akW+ak+1W)aˉW=21(akW+ak+1W)pk+1=pk+vkΔt+12aˉWΔt2pk+1=pk+vkΔt+21aˉWΔt2vk+1=vk+aˉWΔtvk+1=vk+aˉWΔt
+This matches the logic discussed from the SFUISE implementation: it initializes from the current spline estimate, integrates sample-by-sample, then uses the propagated q,pq,p as the next knot initial guess. 
+So your pipeline should be:
+IMU integration⇒initial guess for new knotIMU integration⇒initial guess for new knot
+but the optimizer should still use:
+raw or downsampled IMU spline residuals+UWB spline residuals⇒optimized knotsraw or downsampled IMU spline residuals+UWB spline residuals⇒optimized knots
+6. Should you downsample the IMU?
+For GTSAM, yes, at least for the first implementation.
+UTIL has 1000 Hz IMU. A 10-second window contains roughly:
+1000×10=10,0001000×10=10,000
+IMU samples.
+That is a lot of factors, but not a lot of states, because each IMU factor only connects four knots. Still, GTSAM custom factors can become slow, especially if written in Python.
+A reasonable first setup:
+Δtknot=0.1sΔtknot=0.1sfknot=10Hzfknot=10HzfIMU factor=50Hz or 100HzfIMU factor=50Hz or 100HzfUWB factor=use all UWB if possiblefUWB factor=use all UWB if possible
+I would not start by using only one IMU residual every 0.1 s. That gives you only 10 Hz inertial residuals, which is probably too weak for angular velocity and acceleration constraints. Start with 100 Hz IMU factors. After the math works, test 50 Hz, 100 Hz, 200 Hz, and 1000 Hz.
+7. What not to do
+Do not do this if your goal is SFUISE-style continuous-time fusion:
+preintegrate IMU between knot i and i+1⇒GTSAM PreintegratedImuFactorpreintegrate IMU between knot i and i+1⇒GTSAM PreintegratedImuFactor
+That becomes a discrete-time IMU factor graph, not the same as SFUISE.
+You can do it as a baseline, but then your nodes should be ordinary states:
+Xi=(Ri,pi,vi,bi)Xi=(Ri,pi,vi,bi)
+not only spline control points. That is closer to VIO / GUIF style, not spline fitting. Li’s paper explicitly contrasts SFUISE against a discrete-time graph method using IMU preintegration, UWB ranging, and marginalization priors. 
+8. Recommended GTSAM implementation plan
+For the first working version:
+1.	Use 10 Hz cubic spline knots:
+Xi=(qi,pi,bi)Xi=(qi,pi,bi)
+2.	For each IMU sample after downsampling to 100 Hz, add a custom factor:
+fIMU,k(Xi−2,Xi−1,Xi,Xi+1)fIMU,k(Xi−2,Xi−1,Xi,Xi+1)
+3.	For each UWB TDoA measurement, add:
+fTDoA,k(Xi−2,Xi−1,Xi,Xi+1,TWU)fTDoA,k(Xi−2,Xi−1,Xi,Xi+1,TWU)
+or keep TWUTWU fixed at first.
+4.	Use IMU integration only to initialize new qi,piqi,pi.
+5.	Use p˙(ti)p˙(ti) from the current spline as the velocity for propagation.
+6.	Add priors on the first few knots, gravity, and initial bias.
+7.	After offline batch works, move to sliding window. Keep the previous three knots as fixed “idle knots” because cubic spline factors near the boundary still need them. Li’s Figure 3 shows exactly this active/idle control point logic in the sliding window. 
+So the direct answer is:
+Yes, integrate IMU before creating the next knot only to get a good initial value. But do not replace the spline IMU residuals with that integration unless you intentionally want a discrete-time preintegrated IMU factor graph.
+
+
+in paper or in gtsam implementations if there was new claims you found out and some amazing and professional imporvisation that might work out very good and the modifications which could help or create something new for a state of the art implementation or something worth try to do something is not mentioned in the paper or something could be done for a new paper like Q1 papers or implementation tell me if I agreed we can talk about the impelemnation steps but that must be 100percent reasonable and achieveable and something would worth to do for here these steps looked reasonable is there anything esle necessary for this implementation on gtsam? (my implementatoin is not on python I'm using the main cpp wrapper)
+
+
+Thought for 1m 15s
+Yes. Your baseline plan is reasonable. For a GTSAM C++ implementation, the missing pieces are not mainly “more math”; they are the graph design choices that make the spline formulation stable, fast, and publishable.
+I would separate it into two levels: necessary for a correct implementation and worthwhile improvements that could become a paper contribution.
+1. Necessary for the GTSAM implementation
+The first necessary point is to avoid making each knot into too many separate variables. If you store one knot as separate Rot3, Point3, and Vector6, then one IMU factor touches 12 GTSAM keys because cubic splines need four knots. That works, but it becomes ugly and slower. A better C++ design is a custom GTSAM Value:
+Ki={Ri,  pi,  bi}Ki={Ri,pi,bi}
+with tangent dimension:
+3+3+6=123+3+6=12
+Then each IMU or UWB factor connects only four keys:
+Ki−2,Ki−1,Ki,Ki+1Ki−2,Ki−1,Ki,Ki+1
+This matches the continuous-time factor-graph idea: measurements are evaluated by interpolation, while the optimized variables are only the trajectory parameters. Johnson’s paper explicitly frames continuous-time estimation this way, and notes that sparse interpolation avoids depending on every parameter.  GTSAM supports custom nonlinear factors through NoiseModelFactor, where you implement the residual through evaluateError, so this is natural in C++. 
+The second necessary point is boundary handling. Cubic cumulative B-splines require four consecutive knots. In a sliding window, factors near the left edge still need the previous three knots. SFUISE handles this using active and idle knots; the idle knots are not optimized but still participate in interpolation. Li’s paper shows exactly this sliding-window structure in Figure 3 and explains that three removed knots remain idle so current-window residuals can still be computed continuously.  In GTSAM, you need the same idea: either keep three old knots fixed with strong priors, or maintain them outside the active smoother window.
+The third necessary point is not to create one GTSAM factor per IMU sample at first. The mathematically clean improvement is to create a bundled spline IMU factor per knot interval or per small time block. For example, for all IMU samples inside one spline segment:
+tk∈[ti,ti+1)tk∈[ti,ti+1)
+create one factor:
+fIMUi(Ki−2,Ki−1,Ki,Ki+1)fIMUi(Ki−2,Ki−1,Ki,Ki+1)
+with residual:
+rIMUi=[ra(t1)rω(t1)⋮ra(tN)rω(tN)]rIMUi=ra(t1)rω(t1)⋮ra(tN)rω(tN)
+This is still raw continuous-time IMU fitting, not preintegration. It only reduces factor-object overhead. This is a very practical GTSAM-specific modification and probably the first thing I would do.
+The fourth necessary point is robust UWB handling. Li’s paper says the systems use thresholding to reject UWB outliers, and the UTIL dataset includes NLOS/multipath challenges.  In GTSAM, you should not rely only on hard thresholding. Use robust noise models such as Huber, Tukey, Cauchy, or Geman-McClure on TDoA residuals; GTSAM supports robust m-estimators for downweighting outliers. 
+The fifth necessary point is observability and gauge fixing. For UTIL TDoA, you need priors on at least:
+K0,K1,K2K0,K1,K2
+or a prior on the starting pose and bias. You also need to decide whether TWUTWU, gravity direction, tag lever arm, and time offset are fixed or estimated. SFUISE estimates gravity orientation and TWUTWU during the window-growing stage.  For your first version, fix the tag lever arm and anchor positions, estimate or initialize TWUTWU, and put a prior on gravity norm:
+∥g∥=9.81∥g∥=9.81
+2. Worthwhile modifications that are actually publishable
+The GTSAM port alone is useful, but probably not enough for a strong paper. The best paper-worthy direction is:
+Continuous-time UWB–IMU factor graph in GTSAM with bundled/integral inertial factors, robust TDoA modeling, and adaptive knot scheduling.
+That is reasonable and achievable.
+A. Bundled raw IMU factors
+This is the most practical contribution. Instead of thousands of small factors, use one factor per knot interval. It preserves SFUISE’s raw-residual idea, but makes the GTSAM graph cleaner and faster.
+This would let you compare:
+1000Hz raw factors1000Hz raw factors
+against:
+100Hz downsampled factors100Hz downsampled factors
+against:
+10Hz bundled interval factors10Hz bundled interval factors
+while keeping the same spline state. That is a strong engineering contribution.
+B. Continuous-time inertial integral factor
+This is more novel. Instead of comparing every IMU sample directly, integrate the measured IMU over a short interval and compare it with the integral of the spline-predicted IMU signal over the same interval:
+rω,Δ=∫titi+1ωspline(t) dt−∫titi+1ω^(t) dtrω,Δ=∫titi+1ωspline(t)dt−∫titi+1ω^(t)dtra,Δ=∫titi+1R(t)⊤(p¨(t)+g) dt−∫titi+1a^(t) dtra,Δ=∫titi+1R(t)⊤(p¨(t)+g)dt−∫titi+1a^(t)dt
+This is not classical GTSAM preintegration between discrete states, because the predicted side still comes from the continuous spline. It could reduce residual count while staying continuous-time. This is harder than bundled raw factors, but it is realistic.
+C. Robust TDoA factor with switch variables or dynamic covariance
+Li uses thresholding; GTSAM gives you the chance to do better. A good contribution would be:
+rtdoa,k=sk[(∥p(tk)−am∥−∥p(tk)−an∥)−d^mn,k]rtdoa,k=sk[(∥p(tk)−am∥−∥p(tk)−an∥)−d^mn,k]
+where sksk is either an implicit robust weight or an explicit switch variable. I would first use robust m-estimators, then test switchable constraints only if robust kernels are not enough.
+D. Time-offset estimation
+This could be very valuable. Instead of evaluating UWB at tktk, estimate a scalar time offset:
+tk⋆=tk+Δtuwbtk⋆=tk+Δtuwb
+and use:
+rtdoa,k=htdoa(x(tk+Δtuwb))−z^tdoa,krtdoa,k=htdoa(x(tk+Δtuwb))−z^tdoa,k
+This is achievable in GTSAM as one extra scalar key. It can matter because UWB and IMU are asynchronous, and continuous-time splines make time-offset calibration natural. It is also a clean “continuous-time advantage” that a discrete-time implementation handles less elegantly.
+E. Adaptive or nonuniform knots
+Li explicitly mentions nonuniform B-splines as future work for more efficient state representation.  This is paper-worthy but should not be your first implementation. After the uniform 10 Hz knot version works, you can try adaptive knot insertion based on:
+∥ω^∥,∥a^∥,∣rtdoa∣,trajectory curvature∥ω^∥,∥a^∥,∣rtdoa∣,trajectory curvature
+The idea would be: fewer knots during slow motion, more knots during aggressive motion or UWB disturbance. This is reasonable, but it complicates indexing and fixed-lag smoothing.
+3. What I would not do first
+I would not start with GTSAM’s normal PreintegratedImuFactor as the core method. That turns the method into a discrete-time graph baseline. It is useful as a comparison, but it is not SFUISE-style continuous-time spline fusion.
+I also would not start with high-order splines. Johnson’s comparison shows that higher spline order can increase differentiability, but k=6k=6 often increases computation significantly and did not necessarily improve trajectory accuracy; cubic/fourth-order splines are the right first choice. 
+4. My recommended final design
+Use this:
+Ki={Ri,pi,bi}Ki={Ri,pi,bi}
+with a cubic cumulative spline.
+Add these factor types:
+fIMUblock(Ki−2:i+1)fIMUblock(Ki−2:i+1)fTDoA(Ki−2:i+1,TWU,Δtuwb)fTDoA(Ki−2:i+1,TWU,Δtuwb)fbias(Ki−2:i+1)fbias(Ki−2:i+1)fprior(K0,K1,K2,g,TWU)fprior(K0,K1,K2,g,TWU)
+For the optimizer, use offline batch first. Then use GTSAM fixed-lag/iSAM2 style smoothing. GTSAM has fixed-lag smoother infrastructure where variables are associated with timestamps and old variables are removed from the active lag, but because cubic spline factors need old boundary knots, you must manage the three left-boundary knots carefully. 
+5. The most reasonable “new paper” claim
+A realistic claim would be:
+We present a GTSAM-based continuous-time UWB–inertial factor graph using cubic cumulative spline knots, bundled continuous-time IMU factors, robust TDoA factors, and optional temporal calibration. The method preserves the asynchronous raw-timestamp fusion advantage of SFUISE while reducing factor-graph overhead and improving robustness under NLOS/multipath conditions on UTIL.
+That is not exaggerated. It is implementable, testable, and meaningfully different from simply copying SFUISE.
+
+
+now give me the tdoa_spline factor and later I want imu_spline factro tthen I get the main.cpp file to implenent using gtsam now help me impelemnt that tdoa factor give me the specification and code to implement that
+
+
+Thought for 1m 21s
+Below is a first working C++ TDoA spline factor for GTSAM.
+This version is designed for your first implementation:
+•	Cubic cumulative B-spline.
+•	Four local spline knots per TDoA measurement.
+•	Each knot has:
+Ri∈SO(3),pi∈R3Ri∈SO(3),pi∈R3
+•	Fixed anchors.
+•	Fixed tag lever arm.
+•	Fixed TWUTWU, the transform from world frame to UWB frame.
+•	Numerical Jacobians inside the factor, so you can get it working before writing full analytic Jacobians.
+Li’s SFUISE paper defines the continuous state with quaternion, position, and bias splines, then builds UWB residuals by evaluating the trajectory at the raw measurement timestamp. The ToA residual is written as distance-to-anchor minus measurement, and TDoA is stated to be obtained similarly by using a distance difference.  Johnson’s paper gives the general factor-graph interpretation: interpolated states are not optimized directly; measurements connect to the nearby continuous-time trajectory parameters through the interpolation function. 
+________________________________________
+1. TDoA residual
+For a TDoA measurement between anchor aa and anchor bb:
+zab,k=∥ptagU(tk)−aU∥−∥ptagU(tk)−bU∥+ηkzab,k=∥ptagU(tk)−aU∥−∥ptagU(tk)−bU∥+ηk
+The factor residual is:
+rk=(∥ptagU(tk)−aU∥−∥ptagU(tk)−bU∥)−zab,krk=(∥ptagU(tk)−aU∥−∥ptagU(tk)−bU∥)−zab,k
+The tag position is:
+ptagW(t)=pW(t)+RIW(t) νtagIptagW(t)=pW(t)+RIW(t)νtagI
+Then:
+ptagU(t)=TWUptagW(t)ptagU(t)=TWUptagW(t)
+Important: the measurement zab,kzab,k must be in meters.
+If UTIL gives time difference in seconds, convert using:
+zmeters=cΔtzmeters=cΔt
+where cc is the speed of light.
+________________________________________
+2. Cubic cumulative spline used in the factor
+For a measurement time:
+t∈[ti,ti+1)t∈[ti,ti+1)
+the local knots are:
+{i−2,  i−1,  i,  i+1}{i−2,i−1,i,i+1}
+I will call them locally:
+0,1,2,30,1,2,3
+The normalized time is:
+u=t−tiΔtu=Δtt−ti
+The cumulative basis is:
+λ1=5+3u−3u2+u36λ1=65+3u−3u2+u3λ2=1+3u+3u2−2u36λ2=61+3u+3u2−2u3λ3=u36λ3=6u3
+Position interpolation:
+p(t)=p0+λ1(p1−p0)+λ2(p2−p1)+λ3(p3−p2)p(t)=p0+λ1(p1−p0)+λ2(p2−p1)+λ3(p3−p2)
+Rotation interpolation:
+R(t)=R0Exp⁡(λ1δR1)Exp⁡(λ2δR2)Exp⁡(λ3δR3)R(t)=R0Exp(λ1δR1)Exp(λ2δR2)Exp(λ3δR3)
+where:
+δRj=Log⁡(Rj−1−1Rj)δRj=Log(Rj−1−1Rj)
+________________________________________
+3. TDOASplineFactor.h
+Create this file:
+#pragma once
+
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+#include <gtsam/base/Matrix.h>
+#include <gtsam/base/Vector.h>
+#include <gtsam/base/Manifold.h>
+#include <gtsam/geometry/Rot3.h>
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/nonlinear/NonlinearFactor.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/inference/Key.h>
+
+namespace ctuwb {
+
+class TDOASplineFactor : public gtsam::NoiseModelFactor {
+ public:
+  using Base = gtsam::NoiseModelFactor;
+
+  /**
+   * Local knot order:
+   *   q0,p0 = knot i-2
+   *   q1,p1 = knot i-1
+   *   q2,p2 = knot i
+   *   q3,p3 = knot i+1
+   *
+   * Residual:
+   *   (||p_tag_U - anchorA_U|| - ||p_tag_U - anchorB_U||) - measured_tdoa_m
+   *
+   * T_U_W convention:
+   *   T_U_W.transformFrom(p_W) returns p_U.
+   */
+  TDOASplineFactor(
+      gtsam::Key q0_key,
+      gtsam::Key p0_key,
+      gtsam::Key q1_key,
+      gtsam::Key p1_key,
+      gtsam::Key q2_key,
+      gtsam::Key p2_key,
+      gtsam::Key q3_key,
+      gtsam::Key p3_key,
+      double u,
+      double measured_tdoa_m,
+      const gtsam::Point3& anchorA_U,
+      const gtsam::Point3& anchorB_U,
+      const gtsam::Point3& tag_in_imu,
+      const gtsam::Pose3& T_U_W,
+      const gtsam::SharedNoiseModel& noise_model)
+      : Base(noise_model, gtsam::KeyVector{
+                              q0_key, p0_key,
+                              q1_key, p1_key,
+                              q2_key, p2_key,
+                              q3_key, p3_key}),
+        u_(u),
+        measured_tdoa_m_(measured_tdoa_m),
+        anchorA_U_(anchorA_U),
+        anchorB_U_(anchorB_U),
+        tag_in_imu_(tag_in_imu),
+        T_U_W_(T_U_W) {
+    if (u_ < 0.0 || u_ >= 1.0) {
+      throw std::runtime_error("TDOASplineFactor: u must be in [0, 1).");
+    }
+  }
+
+  ~TDOASplineFactor() override = default;
+
+  gtsam::Vector unwhitenedError(
+      const gtsam::Values& values,
+      boost::optional<std::vector<gtsam::Matrix>&> H = boost::none) const override {
+    const gtsam::KeyVector& ks = this->keys();
+
+    const gtsam::Rot3 R0 = values.at<gtsam::Rot3>(ks[0]);
+    const gtsam::Point3 p0 = values.at<gtsam::Point3>(ks[1]);
+    const gtsam::Rot3 R1 = values.at<gtsam::Rot3>(ks[2]);
+    const gtsam::Point3 p1 = values.at<gtsam::Point3>(ks[3]);
+    const gtsam::Rot3 R2 = values.at<gtsam::Rot3>(ks[4]);
+    const gtsam::Point3 p2 = values.at<gtsam::Point3>(ks[5]);
+    const gtsam::Rot3 R3 = values.at<gtsam::Rot3>(ks[6]);
+    const gtsam::Point3 p3 = values.at<gtsam::Point3>(ks[7]);
+
+    const double r = residual(R0, p0, R1, p1, R2, p2, R3, p3);
+
+    if (H) {
+      H->resize(8);
+
+      constexpr double eps_rot = 1e-6;
+      constexpr double eps_pos = 1e-6;
+
+      (*H)[0] = numericalJacobianRot(0, R0, p0, R1, p1, R2, p2, R3, p3, eps_rot);
+      (*H)[1] = numericalJacobianPos(0, R0, p0, R1, p1, R2, p2, R3, p3, eps_pos);
+
+      (*H)[2] = numericalJacobianRot(1, R0, p0, R1, p1, R2, p2, R3, p3, eps_rot);
+      (*H)[3] = numericalJacobianPos(1, R0, p0, R1, p1, R2, p2, R3, p3, eps_pos);
+
+      (*H)[4] = numericalJacobianRot(2, R0, p0, R1, p1, R2, p2, R3, p3, eps_rot);
+      (*H)[5] = numericalJacobianPos(2, R0, p0, R1, p1, R2, p2, R3, p3, eps_pos);
+
+      (*H)[6] = numericalJacobianRot(3, R0, p0, R1, p1, R2, p2, R3, p3, eps_rot);
+      (*H)[7] = numericalJacobianPos(3, R0, p0, R1, p1, R2, p2, R3, p3, eps_pos);
+    }
+
+    gtsam::Vector e(1);
+    e(0) = r;
+    return e;
+  }
+
+ private:
+  double u_;
+  double measured_tdoa_m_;
+
+  gtsam::Point3 anchorA_U_;
+  gtsam::Point3 anchorB_U_;
+  gtsam::Point3 tag_in_imu_;
+
+  /**
+   * Transform from world frame W to UWB frame U.
+   * T_U_W.transformFrom(p_W) = p_U.
+   */
+  gtsam::Pose3 T_U_W_;
+
+  static gtsam::Vector3 lambda(double u) {
+    const double u2 = u * u;
+    const double u3 = u2 * u;
+
+    gtsam::Vector3 l;
+    l << (5.0 + 3.0 * u - 3.0 * u2 + u3) / 6.0,
+         (1.0 + 3.0 * u + 3.0 * u2 - 2.0 * u3) / 6.0,
+         u3 / 6.0;
+    return l;
+  }
+
+  static gtsam::Rot3 retractRot(const gtsam::Rot3& R,
+                                const gtsam::Vector3& dtheta) {
+    return gtsam::traits<gtsam::Rot3>::Retract(R, dtheta);
+  }
+
+  static gtsam::Point3 retractPoint(const gtsam::Point3& p,
+                                    const gtsam::Vector3& dp) {
+    return p + dp;
+  }
+
+  gtsam::Rot3 interpolateRotation(
+      const gtsam::Rot3& R0,
+      const gtsam::Rot3& R1,
+      const gtsam::Rot3& R2,
+      const gtsam::Rot3& R3) const {
+    const gtsam::Vector3 l = lambda(u_);
+
+    const gtsam::Vector3 d1 = gtsam::Rot3::Logmap(R0.inverse().compose(R1));
+    const gtsam::Vector3 d2 = gtsam::Rot3::Logmap(R1.inverse().compose(R2));
+    const gtsam::Vector3 d3 = gtsam::Rot3::Logmap(R2.inverse().compose(R3));
+
+    return R0
+        .compose(gtsam::Rot3::Expmap(l(0) * d1))
+        .compose(gtsam::Rot3::Expmap(l(1) * d2))
+        .compose(gtsam::Rot3::Expmap(l(2) * d3));
+  }
+
+  gtsam::Point3 interpolatePosition(
+      const gtsam::Point3& p0,
+      const gtsam::Point3& p1,
+      const gtsam::Point3& p2,
+      const gtsam::Point3& p3) const {
+    const gtsam::Vector3 l = lambda(u_);
+
+    return p0
+         + l(0) * (p1 - p0)
+         + l(1) * (p2 - p1)
+         + l(2) * (p3 - p2);
+  }
+
+  double residual(
+      const gtsam::Rot3& R0,
+      const gtsam::Point3& p0,
+      const gtsam::Rot3& R1,
+      const gtsam::Point3& p1,
+      const gtsam::Rot3& R2,
+      const gtsam::Point3& p2,
+      const gtsam::Rot3& R3,
+      const gtsam::Point3& p3) const {
+    const gtsam::Rot3 R_W_I = interpolateRotation(R0, R1, R2, R3);
+    const gtsam::Point3 p_W_I = interpolatePosition(p0, p1, p2, p3);
+
+    const gtsam::Point3 p_tag_W = p_W_I + R_W_I.rotate(tag_in_imu_);
+    const gtsam::Point3 p_tag_U = T_U_W_.transformFrom(p_tag_W);
+
+    const double rangeA = (p_tag_U - anchorA_U_).norm();
+    const double rangeB = (p_tag_U - anchorB_U_).norm();
+
+    return (rangeA - rangeB) - measured_tdoa_m_;
+  }
+
+  gtsam::Matrix numericalJacobianRot(
+      int rot_index,
+      const gtsam::Rot3& R0,
+      const gtsam::Point3& p0,
+      const gtsam::Rot3& R1,
+      const gtsam::Point3& p1,
+      const gtsam::Rot3& R2,
+      const gtsam::Point3& p2,
+      const gtsam::Rot3& R3,
+      const gtsam::Point3& p3,
+      double eps) const {
+    gtsam::Matrix J(1, 3);
+
+    for (int c = 0; c < 3; ++c) {
+      gtsam::Vector3 d = gtsam::Vector3::Zero();
+      d(c) = eps;
+
+      gtsam::Rot3 Rp0 = R0;
+      gtsam::Rot3 Rp1 = R1;
+      gtsam::Rot3 Rp2 = R2;
+      gtsam::Rot3 Rp3 = R3;
+
+      gtsam::Rot3 Rm0 = R0;
+      gtsam::Rot3 Rm1 = R1;
+      gtsam::Rot3 Rm2 = R2;
+      gtsam::Rot3 Rm3 = R3;
+
+      if (rot_index == 0) {
+        Rp0 = retractRot(R0, d);
+        Rm0 = retractRot(R0, -d);
+      } else if (rot_index == 1) {
+        Rp1 = retractRot(R1, d);
+        Rm1 = retractRot(R1, -d);
+      } else if (rot_index == 2) {
+        Rp2 = retractRot(R2, d);
+        Rm2 = retractRot(R2, -d);
+      } else if (rot_index == 3) {
+        Rp3 = retractRot(R3, d);
+        Rm3 = retractRot(R3, -d);
+      }
+
+      const double rp = residual(Rp0, p0, Rp1, p1, Rp2, p2, Rp3, p3);
+      const double rm = residual(Rm0, p0, Rm1, p1, Rm2, p2, Rm3, p3);
+
+      J(0, c) = (rp - rm) / (2.0 * eps);
+    }
+
+    return J;
+  }
+
+  gtsam::Matrix numericalJacobianPos(
+      int pos_index,
+      const gtsam::Rot3& R0,
+      const gtsam::Point3& p0,
+      const gtsam::Rot3& R1,
+      const gtsam::Point3& p1,
+      const gtsam::Rot3& R2,
+      const gtsam::Point3& p2,
+      const gtsam::Rot3& R3,
+      const gtsam::Point3& p3,
+      double eps) const {
+    gtsam::Matrix J(1, 3);
+
+    for (int c = 0; c < 3; ++c) {
+      gtsam::Vector3 d = gtsam::Vector3::Zero();
+      d(c) = eps;
+
+      gtsam::Point3 pp0 = p0;
+      gtsam::Point3 pp1 = p1;
+      gtsam::Point3 pp2 = p2;
+      gtsam::Point3 pp3 = p3;
+
+      gtsam::Point3 pm0 = p0;
+      gtsam::Point3 pm1 = p1;
+      gtsam::Point3 pm2 = p2;
+      gtsam::Point3 pm3 = p3;
+
+      if (pos_index == 0) {
+        pp0 = retractPoint(p0, d);
+        pm0 = retractPoint(p0, -d);
+      } else if (pos_index == 1) {
+        pp1 = retractPoint(p1, d);
+        pm1 = retractPoint(p1, -d);
+      } else if (pos_index == 2) {
+        pp2 = retractPoint(p2, d);
+        pm2 = retractPoint(p2, -d);
+      } else if (pos_index == 3) {
+        pp3 = retractPoint(p3, d);
+        pm3 = retractPoint(p3, -d);
+      }
+
+      const double rp = residual(R0, pp0, R1, pp1, R2, pp2, R3, pp3);
+      const double rm = residual(R0, pm0, R1, pm1, R2, pm2, R3, pm3);
+
+      J(0, c) = (rp - rm) / (2.0 * eps);
+    }
+
+    return J;
+  }
+};
+
+}  // namespace ctuwb
+GTSAM’s NoiseModelFactorN is convenient when the number of variables is fixed and small, but because this factor touches eight keys, deriving from the more general NoiseModelFactor is cleaner here. GTSAM’s custom/nonlinear factors are designed around returning an unwhitened residual and optional Jacobians, while the noise model handles whitening and robust weighting. 
+________________________________________
+4. Adding one TDoA factor in main.cpp
+Example usage:
+#include "TDOASplineFactor.h"
+
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/noiseModel/Diagonal.h>
+#include <gtsam/noiseModel/Robust.h>
+#include <gtsam/noiseModel/mEstimator/Huber.h>
+
+using gtsam::symbol_shorthand::R;  // rotation knot
+using gtsam::symbol_shorthand::P;  // position knot
+
+void addTDOAFactorExample(gtsam::NonlinearFactorGraph& graph) {
+  const int i = 25;  // measurement belongs to spline interval [t_i, t_{i+1})
+
+  const double u = 0.37;  // normalized time inside interval
+  const double measured_tdoa_m = 0.42;  // meters
+
+  const gtsam::Point3 anchorA_U(0.0, 0.0, 2.0);
+  const gtsam::Point3 anchorB_U(4.0, 0.0, 2.0);
+
+  // UWB tag position expressed in IMU/body frame.
+  // If unknown for first test, start with zero.
+  const gtsam::Point3 tag_in_imu(0.0, 0.0, 0.0);
+
+  // Transform from world frame W to UWB frame U.
+  // For first test, use identity if your world frame is already UWB frame.
+  const gtsam::Pose3 T_U_W(gtsam::Rot3::Identity(), gtsam::Point3(0.0, 0.0, 0.0));
+
+  const double sigma_tdoa_m = 0.10;
+
+  auto gaussian = gtsam::noiseModel::Isotropic::Sigma(1, sigma_tdoa_m);
+
+  auto robust = gtsam::noiseModel::Robust::Create(
+      gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+      gaussian);
+
+  graph.add(boost::make_shared<ctuwb::TDOASplineFactor>(
+      R(i - 2), P(i - 2),
+      R(i - 1), P(i - 1),
+      R(i),     P(i),
+      R(i + 1), P(i + 1),
+      u,
+      measured_tdoa_m,
+      anchorA_U,
+      anchorB_U,
+      tag_in_imu,
+      T_U_W,
+      robust));
+}
+Using a robust model is strongly recommended for UTIL because UWB/TDoA is affected by NLOS and multipath. Li’s benchmark explicitly discusses signal interference, NLOS/multipath, and thresholding for UWB outliers; GTSAM lets you do this more cleanly using robust noise models.  GTSAM supports robust m-estimators by wrapping a base Gaussian noise model. 
+________________________________________
+5. How to compute i and u from timestamp
+Assume:
+double knot_dt = 0.1;     // 10 Hz knots
+double t0 = first_knot_time;
+double t = tdoa_timestamp;
+Then:
+double s = (t - t0) / knot_dt;
+int i = static_cast<int>(std::floor(s));
+double u = s - static_cast<double>(i);
+Then the TDoA factor uses knots:
+i - 2, i - 1, i, i + 1
+Only add the factor if:
+i >= 2 && i + 1 < number_of_knots
+For sliding window, keep the previous three knots as fixed/idle boundary knots, just like SFUISE does for cubic splines. Li’s Figure 3 shows that recently removed knots become idle: not optimized, but still used for residual interpolation. 
+________________________________________
+6. First tests you should run
+Before connecting UTIL, test the factor alone.
+Create four knots with the same position and identity rotation:
+values.insert(R(0), gtsam::Rot3::Identity());
+values.insert(P(0), gtsam::Point3(1.0, 1.0, 1.0));
+
+values.insert(R(1), gtsam::Rot3::Identity());
+values.insert(P(1), gtsam::Point3(1.0, 1.0, 1.0));
+
+values.insert(R(2), gtsam::Rot3::Identity());
+values.insert(P(2), gtsam::Point3(1.0, 1.0, 1.0));
+
+values.insert(R(3), gtsam::Rot3::Identity());
+values.insert(P(3), gtsam::Point3(1.0, 1.0, 1.0));
+Then manually compute:
+double expected =
+    (p_tag_U - anchorA_U).norm()
+  - (p_tag_U - anchorB_U).norm();
+Set:
+measured_tdoa_m = expected;
+The factor error should become almost zero.
+________________________________________
+7. Important implementation note
+This first version uses numerical Jacobians. That is acceptable for getting the full GTSAM pipeline working.
+Later, for performance, replace the numerical Jacobians with analytic Jacobians. But do not start there. First make sure:
+1.	TDoA residual sign is correct.
+2.	Anchor pair ordering is correct.
+3.	Measurement unit is meters.
+4.	TWUTWU convention is correct.
+5.	Spline indexing is correct.
+6.	Optimization reduces TDoA residuals on a small batch.
+The next factor should be the IMUSplineFactor, and it should use the same four-knot local interpolation structure.
+
+
+now give me imu factor
+
+
+Thought for 1m 32s
+Below is a **working first-version GTSAM C++ IMU spline factor**. It follows the SFUISE residual structure: interpolate spline pose, acceleration, angular velocity, and bias at the IMU timestamp, then compare spline-predicted IMU readings against measured accelerometer/gyroscope readings. Li’s paper defines the IMU residual as accelerometer residual, gyroscope residual, and bias residual from interpolated spline quantities. :contentReference[oaicite:0]{index=0} This version uses: \[ \mathcal{K}_i = \{R_i,\ p_i,\ b_i\} \] with separate GTSAM keys: ```cpp R(i) // Rot3 P(i) // Point3 B(i) // Vector6 = [ba, bg] ``` Each IMU factor connects four cubic spline knots: \[ \mathcal{K}_{i-2},\mathcal{K}_{i-1},\mathcal{K}_{i},\mathcal{K}_{i+1} \] The factor residual is 12D: \[ r = \begin{bmatrix} r_a\\ r_g\\ r_{\dot b} \end{bmatrix} \in \mathbb{R}^{12} \] where: \[ r_a = R(t)^\top(\ddot p(t)+g^W)+b_a(t)-\hat a(t) \] \[ r_g = \omega(t)+b_g(t)-\hat\omega(t) \] \[ r_{\dot b} = \dot b(t) \] The last term is a continuous-time bias smoothness prior. It is not exactly Li’s discrete \(b(t_{k+1})-b(t_k)\), but it is the clean GTSAM spline equivalent for the first implementation. --- ## `IMUSplineFactor.h` ```cpp #pragma once #include <cmath> #include <stdexcept> #include <vector> #include <gtsam/base/Matrix.h> #include <gtsam/base/Vector.h> #include <gtsam/base/Manifold.h> #include <gtsam/geometry/Rot3.h> #include <gtsam/geometry/Point3.h> #include <gtsam/nonlinear/NonlinearFactor.h> #include <gtsam/nonlinear/Values.h> #include <gtsam/inference/Key.h> namespace ctuwb { class IMUSplineFactor : public gtsam::NoiseModelFactor { public: using Base = gtsam::NoiseModelFactor; /** * Key order: * * R0, P0, B0 = knot i-2 * R1, P1, B1 = knot i-1 * R2, P2, B2 = knot i * R3, P3, B3 = knot i+1 * * Bk is Vector6: * Bk.head<3>() = accelerometer bias * Bk.tail<3>() = gyroscope bias * * Residual: * r_acc = R(t)^T * (p_ddot(t) + gravity_W) + ba(t) - acc_meas * r_gyro = omega_body(t) + bg(t) - gyro_meas * r_bdot = b_dot(t) * * Residual dimension = 12. */ IMUSplineFactor( gtsam::Key R0_key, gtsam::Key P0_key, gtsam::Key B0_key, gtsam::Key R1_key, gtsam::Key P1_key, gtsam::Key B1_key, gtsam::Key R2_key, gtsam::Key P2_key, gtsam::Key B2_key, gtsam::Key R3_key, gtsam::Key P3_key, gtsam::Key B3_key, double u, double knot_dt, const gtsam::Vector3& acc_meas, const gtsam::Vector3& gyro_meas, const gtsam::Vector3& gravity_W, const gtsam::SharedNoiseModel& noise_model) : Base(noise_model, gtsam::KeyVector{ R0_key, P0_key, B0_key, R1_key, P1_key, B1_key, R2_key, P2_key, B2_key, R3_key, P3_key, B3_key}), u_(u), knot_dt_(knot_dt), acc_meas_(acc_meas), gyro_meas_(gyro_meas), gravity_W_(gravity_W) { if (u_ < 0.0 || u_ >= 1.0) { throw std::runtime_error("IMUSplineFactor: u must be in [0, 1)."); } if (knot_dt_ <= 0.0) { throw std::runtime_error("IMUSplineFactor: knot_dt must be positive."); } } ~IMUSplineFactor() override = default; gtsam::Vector unwhitenedError( const gtsam::Values& values, boost::optional<std::vector<gtsam::Matrix>&> H = boost::none) const override { const gtsam::KeyVector& ks = this->keys(); const gtsam::Rot3 R0 = values.at<gtsam::Rot3>(ks[0]); const gtsam::Point3 P0 = values.at<gtsam::Point3>(ks[1]); const gtsam::Vector B0 = values.at<gtsam::Vector>(ks[2]); const gtsam::Rot3 R1 = values.at<gtsam::Rot3>(ks[3]); const gtsam::Point3 P1 = values.at<gtsam::Point3>(ks[4]); const gtsam::Vector B1 = values.at<gtsam::Vector>(ks[5]); const gtsam::Rot3 R2 = values.at<gtsam::Rot3>(ks[6]); const gtsam::Point3 P2 = values.at<gtsam::Point3>(ks[7]); const gtsam::Vector B2 = values.at<gtsam::Vector>(ks[8]); const gtsam::Rot3 R3 = values.at<gtsam::Rot3>(ks[9]); const gtsam::Point3 P3 = values.at<gtsam::Point3>(ks[10]); const gtsam::Vector B3 = values.at<gtsam::Vector>(ks[11]); checkBiasSize(B0); checkBiasSize(B1); checkBiasSize(B2); checkBiasSize(B3); const gtsam::Vector e = residual(R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3); if (H) { H->resize(12); constexpr double eps_rot = 1e-6; constexpr double eps_pos = 1e-6; constexpr double eps_bias = 1e-6; (*H)[0] = numericalJacobianRot(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[1] = numericalJacobianPos(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[2] = numericalJacobianBias(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[3] = numericalJacobianRot(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[4] = numericalJacobianPos(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[5] = numericalJacobianBias(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[6] = numericalJacobianRot(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[7] = numericalJacobianPos(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[8] = numericalJacobianBias(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[9] = numericalJacobianRot(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[10] = numericalJacobianPos(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[11] = numericalJacobianBias(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); } return e; } private: double u_; double knot_dt_; gtsam::Vector3 acc_meas_; gtsam::Vector3 gyro_meas_; gtsam::Vector3 gravity_W_; static void checkBiasSize(const gtsam::Vector& b) { if (b.size() != 6) { throw std::runtime_error("IMUSplineFactor: bias vector must have size 6."); } } static gtsam::Vector3 lambda(double u) { const double u2 = u * u; const double u3 = u2 * u; gtsam::Vector3 l; l << (5.0 + 3.0 * u - 3.0 * u2 + u3) / 6.0, (1.0 + 3.0 * u + 3.0 * u2 - 2.0 * u3) / 6.0, u3 / 6.0; return l; } static gtsam::Vector3 lambdaDot(double u, double dt) { const double u2 = u * u; gtsam::Vector3 ldot_du; ldot_du << (3.0 - 6.0 * u + 3.0 * u2) / 6.0, (3.0 + 6.0 * u - 6.0 * u2) / 6.0, (3.0 * u2) / 6.0; return ldot_du / dt; } static gtsam::Vector3 lambdaDDot(double u, double dt) { gtsam::Vector3 lddot_du; lddot_du << (-6.0 + 6.0 * u) / 6.0, (6.0 - 12.0 * u) / 6.0, (6.0 * u) / 6.0; return lddot_du / (dt * dt); } static gtsam::Rot3 retractRot(const gtsam::Rot3& R, const gtsam::Vector3& dtheta) { return gtsam::traits<gtsam::Rot3>::Retract(R, dtheta); } static gtsam::Point3 retractPoint(const gtsam::Point3& p, const gtsam::Vector3& dp) { return p + dp; } static gtsam::Vector retractBias(const gtsam::Vector& b, const gtsam::Vector& db) { return b + db; } gtsam::Rot3 interpolateRotationAtU( double u, const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { if (u < 0.0 || u >= 1.0) { throw std::runtime_error("IMUSplineFactor: interpolateRotationAtU outside [0,1)."); } const gtsam::Vector3 l = lambda(u); const gtsam::Vector3 d1 = gtsam::Rot3::Logmap(R0.inverse().compose(R1)); const gtsam::Vector3 d2 = gtsam::Rot3::Logmap(R1.inverse().compose(R2)); const gtsam::Vector3 d3 = gtsam::Rot3::Logmap(R2.inverse().compose(R3)); return R0 .compose(gtsam::Rot3::Expmap(l(0) * d1)) .compose(gtsam::Rot3::Expmap(l(1) * d2)) .compose(gtsam::Rot3::Expmap(l(2) * d3)); } gtsam::Rot3 interpolateRotation( const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { return interpolateRotationAtU(u_, R0, R1, R2, R3); } gtsam::Point3 interpolatePosition( const gtsam::Point3& P0, const gtsam::Point3& P1, const gtsam::Point3& P2, const gtsam::Point3& P3) const { const gtsam::Vector3 l = lambda(u_); return P0 + l(0) * (P1 - P0) + l(1) * (P2 - P1) + l(2) * (P3 - P2); } gtsam::Vector3 interpolateAcceleration( const gtsam::Point3& P0, const gtsam::Point3& P1, const gtsam::Point3& P2, const gtsam::Point3& P3) const { const gtsam::Vector3 lddot = lambdaDDot(u_, knot_dt_); return lddot(0) * (P1 - P0) + lddot(1) * (P2 - P1) + lddot(2) * (P3 - P2); } gtsam::Vector interpolateBias( const gtsam::Vector& B0, const gtsam::Vector& B1, const gtsam::Vector& B2, const gtsam::Vector& B3) const { const gtsam::Vector3 l = lambda(u_); return B0 + l(0) * (B1 - B0) + l(1) * (B2 - B1) + l(2) * (B3 - B2); } gtsam::Vector interpolateBiasDot( const gtsam::Vector& B0, const gtsam::Vector& B1, const gtsam::Vector& B2, const gtsam::Vector& B3) const { const gtsam::Vector3 ldot = lambdaDot(u_, knot_dt_); return ldot(0) * (B1 - B0) + ldot(1) * (B2 - B1) + ldot(2) * (B3 - B2); } /** * Numerical body-frame angular velocity: * * omega_body = vee(R(t)^T * Rdot(t)) * * This is for the first working implementation. * Later, replace it with the analytic recursive formula from the quaternion spline paper. */ gtsam::Vector3 interpolateBodyAngularVelocity( const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { const double eps_t = std::min(1e-4, 0.01 * knot_dt_); const double eps_u = eps_t / knot_dt_; const gtsam::Rot3 Rt = interpolateRotationAtU(u_, R0, R1, R2, R3); if (u_ - eps_u >= 0.0 && u_ + eps_u < 1.0) { const gtsam::Rot3 Rm = interpolateRotationAtU(u_ - eps_u, R0, R1, R2, R3); const gtsam::Rot3 Rp = interpolateRotationAtU(u_ + eps_u, R0, R1, R2, R3); const gtsam::Matrix3 Rmat = Rt.matrix(); const gtsam::Matrix3 Rdot = (Rp.matrix() - Rm.matrix()) / (2.0 * eps_t); const gtsam::Matrix3 Omega = Rmat.transpose() * Rdot; gtsam::Vector3 omega; omega << 0.5 * (Omega(2, 1) - Omega(1, 2)), 0.5 * (Omega(0, 2) - Omega(2, 0)), 0.5 * (Omega(1, 0) - Omega(0, 1)); return omega; } if (u_ + eps_u < 1.0) { const gtsam::Rot3 Rp = interpolateRotationAtU(u_ + eps_u, R0, R1, R2, R3); return gtsam::Rot3::Logmap(Rt.inverse().compose(Rp)) / eps_t; } const gtsam::Rot3 Rm = interpolateRotationAtU(u_ - eps_u, R0, R1, R2, R3); return gtsam::Rot3::Logmap(Rm.inverse().compose(Rt)) / eps_t; } gtsam::Vector residual( const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3) const { const gtsam::Rot3 R_W_I = interpolateRotation(R0, R1, R2, R3); const gtsam::Vector3 pddot_W = interpolateAcceleration(P0, P1, P2, P3); const gtsam::Vector3 omega_body = interpolateBodyAngularVelocity(R0, R1, R2, R3); const gtsam::Vector B = interpolateBias(B0, B1, B2, B3); const gtsam::Vector Bdot = interpolateBiasDot(B0, B1, B2, B3); const gtsam::Vector3 ba = B.head<3>(); const gtsam::Vector3 bg = B.tail<3>(); const gtsam::Vector3 acc_pred_body = R_W_I.unrotate(pddot_W + gravity_W_) + ba; const gtsam::Vector3 gyro_pred_body = omega_body + bg; gtsam::Vector e(12); e.segment<3>(0) = acc_pred_body - acc_meas_; e.segment<3>(3) = gyro_pred_body - gyro_meas_; e.segment<6>(6) = Bdot; return e; } gtsam::Matrix numericalJacobianRot( int rot_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 3); for (int c = 0; c < 3; ++c) { gtsam::Vector3 d = gtsam::Vector3::Zero(); d(c) = eps; gtsam::Rot3 Rp0 = R0, Rp1 = R1, Rp2 = R2, Rp3 = R3; gtsam::Rot3 Rm0 = R0, Rm1 = R1, Rm2 = R2, Rm3 = R3; if (rot_index == 0) { Rp0 = retractRot(R0, d); Rm0 = retractRot(R0, -d); } else if (rot_index == 1) { Rp1 = retractRot(R1, d); Rm1 = retractRot(R1, -d); } else if (rot_index == 2) { Rp2 = retractRot(R2, d); Rm2 = retractRot(R2, -d); } else if (rot_index == 3) { Rp3 = retractRot(R3, d); Rm3 = retractRot(R3, -d); } const gtsam::Vector ep = residual(Rp0, P0, B0, Rp1, P1, B1, Rp2, P2, B2, Rp3, P3, B3); const gtsam::Vector em = residual(Rm0, P0, B0, Rm1, P1, B1, Rm2, P2, B2, Rm3, P3, B3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } gtsam::Matrix numericalJacobianPos( int pos_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 3); for (int c = 0; c < 3; ++c) { gtsam::Vector3 d = gtsam::Vector3::Zero(); d(c) = eps; gtsam::Point3 Pp0 = P0, Pp1 = P1, Pp2 = P2, Pp3 = P3; gtsam::Point3 Pm0 = P0, Pm1 = P1, Pm2 = P2, Pm3 = P3; if (pos_index == 0) { Pp0 = retractPoint(P0, d); Pm0 = retractPoint(P0, -d); } else if (pos_index == 1) { Pp1 = retractPoint(P1, d); Pm1 = retractPoint(P1, -d); } else if (pos_index == 2) { Pp2 = retractPoint(P2, d); Pm2 = retractPoint(P2, -d); } else if (pos_index == 3) { Pp3 = retractPoint(P3, d); Pm3 = retractPoint(P3, -d); } const gtsam::Vector ep = residual(R0, Pp0, B0, R1, Pp1, B1, R2, Pp2, B2, R3, Pp3, B3); const gtsam::Vector em = residual(R0, Pm0, B0, R1, Pm1, B1, R2, Pm2, B2, R3, Pm3, B3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } gtsam::Matrix numericalJacobianBias( int bias_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 6); for (int c = 0; c < 6; ++c) { gtsam::Vector d = gtsam::Vector::Zero(6); d(c) = eps; gtsam::Vector Bp0 = B0, Bp1 = B1, Bp2 = B2, Bp3 = B3; gtsam::Vector Bm0 = B0, Bm1 = B1, Bm2 = B2, Bm3 = B3; if (bias_index == 0) { Bp0 = retractBias(B0, d); Bm0 = retractBias(B0, -d); } else if (bias_index == 1) { Bp1 = retractBias(B1, d); Bm1 = retractBias(B1, -d); } else if (bias_index == 2) { Bp2 = retractBias(B2, d); Bm2 = retractBias(B2, -d); } else if (bias_index == 3) { Bp3 = retractBias(B3, d); Bm3 = retractBias(B3, -d); } const gtsam::Vector ep = residual(R0, P0, Bp0, R1, P1, Bp1, R2, P2, Bp2, R3, P3, Bp3); const gtsam::Vector em = residual(R0, P0, Bm0, R1, P1, Bm1, R2, P2, Bm2, R3, P3, Bm3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } }; } // namespace ctuwb ``` --- ## Add one IMU factor in `main.cpp` ```cpp #include "IMUSplineFactor.h" #include <gtsam/inference/Symbol.h> #include <gtsam/nonlinear/NonlinearFactorGraph.h> #include <gtsam/noiseModel/Diagonal.h> using gtsam::symbol_shorthand::R; using gtsam::symbol_shorthand::P; using gtsam::symbol_shorthand::B; void addIMUFactorExample(gtsam::NonlinearFactorGraph& graph) { const int i = 25; // IMU timestamp is inside [t_i, t_{i+1}) const double u = 0.37; // normalized time inside spline interval const double knot_dt = 0.1; // 10 Hz knots gtsam::Vector3 acc_meas; acc_meas << 0.02, -0.01, 9.80; gtsam::Vector3 gyro_meas; gyro_meas << 0.001, -0.002, 0.004; // IMPORTANT: // This must match your convention. // With SFUISE-style residual: acc_pred = R^T * (pddot + gravity_W) + ba. // For a z-up world and stationary IMU reading about +9.81 on body z, // start with gravity_W = [0, 0, 9.81]. gtsam::Vector3 gravity_W; gravity_W << 0.0, 0.0, 9.81; const double sigma_acc = 0.10; // m/s^2 const double sigma_gyro = 0.01; // rad/s const double sigma_ba_dot = 0.05; // m/s^3, tune const double sigma_bg_dot = 0.005; // rad/s^2, tune gtsam::Vector sigmas(12); sigmas.segment<3>(0).setConstant(sigma_acc); sigmas.segment<3>(3).setConstant(sigma_gyro); sigmas.segment<3>(6).setConstant(sigma_ba_dot); sigmas.segment<3>(9).setConstant(sigma_bg_dot); auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas); graph.add(boost::make_shared<ctuwb::IMUSplineFactor>( R(i - 2), P(i - 2), B(i - 2), R(i - 1), P(i - 1), B(i - 1), R(i), P(i), B(i), R(i + 1), P(i + 1), B(i + 1), u, knot_dt, acc_meas, gyro_meas, gravity_W, noise)); } ``` --- ## Insert initial bias values When you initialize your knots: ```cpp gtsam::Values values; for (int k = 0; k < num_knots; ++k) { values.insert(R(k), gtsam::Rot3::Identity()); values.insert(P(k), gtsam::Point3(0.0, 0.0, 0.0)); gtsam::Vector bias = gtsam::Vector::Zero(6); values.insert(B(k), bias); } ``` --- ## Timestamp to spline interval Same as before: ```cpp double s = (imu_time - first_knot_time) / knot_dt; int i = static_cast<int>(std::floor(s)); double u = s - static_cast<double>(i); if (i >= 2 && i + 1 < num_knots) { // add IMUSplineFactor } ``` For UTIL, the paper says the dataset has IMU at **1000 Hz** and TDoA at **200–500 Hz**, while SFUISE uses a 100-knot sliding window at 10 Hz. :contentReference[oaicite:1]{index=1} So for your first GTSAM test, do not add all 1000 Hz IMU samples. Start with 100 Hz or 200 Hz IMU factors, then benchmark higher rates later. --- ## Important notes This code is intentionally a **prototype-stable factor**, not the final fast factor. The expensive part is here: ```cpp interpolateBodyAngularVelocity(...) ``` It computes angular velocity numerically from the spline rotation. That is acceptable for the first implementation, but after your graph works, replace it with the analytic recursive quaternion/SO(3) angular velocity interpolation. Li’s paper derives recursive angular velocity interpolation for cubic quaternion B-splines, which is what you eventually want for speed and clean Jacobians. :contentReference[oaicite:2]{index=2} Your next implementation order should be: 1. Run TDoA factor only. 2. Add this IMU factor with **fixed biases** or strong bias priors. 3. Then allow bias knots to optimize. 4. Then replace numerical angular velocity with analytic angular velocity. 5. Then replace numerical Jacobians with analytic Jacobians.
+
+
+give me the imu factor agin 
+
+
+Thought for 14s
+Here is the **IMU spline factor again**, as a complete `IMUSplineFactor.h`. This is the first working/prototype version for GTSAM C++. It uses cubic cumulative spline interpolation and **numerical Jacobians**. Later you can replace the angular velocity and Jacobians with analytic versions. The residual follows the SFUISE idea: evaluate acceleration, angular velocity, and bias from the continuous-time spline at the raw IMU timestamp, then compare them to the IMU measurement. Li’s paper defines the IMU residual from interpolated acceleration, angular velocity, and bias terms in its spline fitting framework. :contentReference[oaicite:0]{index=0} ```cpp #pragma once #include <cmath> #include <stdexcept> #include <vector> #include <gtsam/base/Matrix.h> #include <gtsam/base/Vector.h> #include <gtsam/base/Manifold.h> #include <gtsam/geometry/Rot3.h> #include <gtsam/geometry/Point3.h> #include <gtsam/nonlinear/NonlinearFactor.h> #include <gtsam/nonlinear/Values.h> #include <gtsam/inference/Key.h> namespace ctuwb { class IMUSplineFactor : public gtsam::NoiseModelFactor { public: using Base = gtsam::NoiseModelFactor; /** * Key order: * * R0, P0, B0 = knot i-2 * R1, P1, B1 = knot i-1 * R2, P2, B2 = knot i * R3, P3, B3 = knot i+1 * * Bk is Vector6: * Bk.head<3>() = accelerometer bias * Bk.tail<3>() = gyroscope bias * * Residual: * r_acc = R(t)^T * (p_ddot(t) + gravity_W) + ba(t) - acc_meas * r_gyro = omega_body(t) + bg(t) - gyro_meas * r_bdot = b_dot(t) * * Residual dimension = 12. */ IMUSplineFactor( gtsam::Key R0_key, gtsam::Key P0_key, gtsam::Key B0_key, gtsam::Key R1_key, gtsam::Key P1_key, gtsam::Key B1_key, gtsam::Key R2_key, gtsam::Key P2_key, gtsam::Key B2_key, gtsam::Key R3_key, gtsam::Key P3_key, gtsam::Key B3_key, double u, double knot_dt, const gtsam::Vector3& acc_meas, const gtsam::Vector3& gyro_meas, const gtsam::Vector3& gravity_W, const gtsam::SharedNoiseModel& noise_model) : Base(noise_model, gtsam::KeyVector{ R0_key, P0_key, B0_key, R1_key, P1_key, B1_key, R2_key, P2_key, B2_key, R3_key, P3_key, B3_key}), u_(u), knot_dt_(knot_dt), acc_meas_(acc_meas), gyro_meas_(gyro_meas), gravity_W_(gravity_W) { if (u_ < 0.0 || u_ >= 1.0) { throw std::runtime_error("IMUSplineFactor: u must be in [0, 1)."); } if (knot_dt_ <= 0.0) { throw std::runtime_error("IMUSplineFactor: knot_dt must be positive."); } } ~IMUSplineFactor() override = default; gtsam::Vector unwhitenedError( const gtsam::Values& values, boost::optional<std::vector<gtsam::Matrix>&> H = boost::none) const override { const gtsam::KeyVector& ks = this->keys(); const gtsam::Rot3 R0 = values.at<gtsam::Rot3>(ks[0]); const gtsam::Point3 P0 = values.at<gtsam::Point3>(ks[1]); const gtsam::Vector B0 = values.at<gtsam::Vector>(ks[2]); const gtsam::Rot3 R1 = values.at<gtsam::Rot3>(ks[3]); const gtsam::Point3 P1 = values.at<gtsam::Point3>(ks[4]); const gtsam::Vector B1 = values.at<gtsam::Vector>(ks[5]); const gtsam::Rot3 R2 = values.at<gtsam::Rot3>(ks[6]); const gtsam::Point3 P2 = values.at<gtsam::Point3>(ks[7]); const gtsam::Vector B2 = values.at<gtsam::Vector>(ks[8]); const gtsam::Rot3 R3 = values.at<gtsam::Rot3>(ks[9]); const gtsam::Point3 P3 = values.at<gtsam::Point3>(ks[10]); const gtsam::Vector B3 = values.at<gtsam::Vector>(ks[11]); checkBiasSize(B0); checkBiasSize(B1); checkBiasSize(B2); checkBiasSize(B3); const gtsam::Vector e = residual(R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3); if (H) { H->resize(12); constexpr double eps_rot = 1e-6; constexpr double eps_pos = 1e-6; constexpr double eps_bias = 1e-6; (*H)[0] = numericalJacobianRot(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[1] = numericalJacobianPos(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[2] = numericalJacobianBias(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[3] = numericalJacobianRot(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[4] = numericalJacobianPos(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[5] = numericalJacobianBias(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[6] = numericalJacobianRot(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[7] = numericalJacobianPos(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[8] = numericalJacobianBias(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); (*H)[9] = numericalJacobianRot(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot); (*H)[10] = numericalJacobianPos(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos); (*H)[11] = numericalJacobianBias(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias); } return e; } private: double u_; double knot_dt_; gtsam::Vector3 acc_meas_; gtsam::Vector3 gyro_meas_; gtsam::Vector3 gravity_W_; static void checkBiasSize(const gtsam::Vector& b) { if (b.size() != 6) { throw std::runtime_error("IMUSplineFactor: bias vector must have size 6."); } } static gtsam::Vector3 lambda(double u) { const double u2 = u * u; const double u3 = u2 * u; gtsam::Vector3 l; l << (5.0 + 3.0 * u - 3.0 * u2 + u3) / 6.0, (1.0 + 3.0 * u + 3.0 * u2 - 2.0 * u3) / 6.0, u3 / 6.0; return l; } static gtsam::Vector3 lambdaDot(double u, double dt) { const double u2 = u * u; gtsam::Vector3 ldot_du; ldot_du << (3.0 - 6.0 * u + 3.0 * u2) / 6.0, (3.0 + 6.0 * u - 6.0 * u2) / 6.0, (3.0 * u2) / 6.0; return ldot_du / dt; } static gtsam::Vector3 lambdaDDot(double u, double dt) { gtsam::Vector3 lddot_du; lddot_du << (-6.0 + 6.0 * u) / 6.0, (6.0 - 12.0 * u) / 6.0, (6.0 * u) / 6.0; return lddot_du / (dt * dt); } static gtsam::Rot3 retractRot( const gtsam::Rot3& R, const gtsam::Vector3& dtheta) { return gtsam::traits<gtsam::Rot3>::Retract(R, dtheta); } static gtsam::Point3 retractPoint( const gtsam::Point3& p, const gtsam::Vector3& dp) { return p + dp; } static gtsam::Vector retractBias( const gtsam::Vector& b, const gtsam::Vector& db) { return b + db; } gtsam::Rot3 interpolateRotationAtU( double u, const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { if (u < 0.0 || u >= 1.0) { throw std::runtime_error("IMUSplineFactor: interpolateRotationAtU outside [0,1)."); } const gtsam::Vector3 l = lambda(u); const gtsam::Vector3 d1 = gtsam::Rot3::Logmap(R0.inverse().compose(R1)); const gtsam::Vector3 d2 = gtsam::Rot3::Logmap(R1.inverse().compose(R2)); const gtsam::Vector3 d3 = gtsam::Rot3::Logmap(R2.inverse().compose(R3)); return R0 .compose(gtsam::Rot3::Expmap(l(0) * d1)) .compose(gtsam::Rot3::Expmap(l(1) * d2)) .compose(gtsam::Rot3::Expmap(l(2) * d3)); } gtsam::Rot3 interpolateRotation( const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { return interpolateRotationAtU(u_, R0, R1, R2, R3); } gtsam::Point3 interpolatePosition( const gtsam::Point3& P0, const gtsam::Point3& P1, const gtsam::Point3& P2, const gtsam::Point3& P3) const { const gtsam::Vector3 l = lambda(u_); return P0 + l(0) * (P1 - P0) + l(1) * (P2 - P1) + l(2) * (P3 - P2); } gtsam::Vector3 interpolateAcceleration( const gtsam::Point3& P0, const gtsam::Point3& P1, const gtsam::Point3& P2, const gtsam::Point3& P3) const { const gtsam::Vector3 lddot = lambdaDDot(u_, knot_dt_); return lddot(0) * (P1 - P0) + lddot(1) * (P2 - P1) + lddot(2) * (P3 - P2); } gtsam::Vector interpolateBias( const gtsam::Vector& B0, const gtsam::Vector& B1, const gtsam::Vector& B2, const gtsam::Vector& B3) const { const gtsam::Vector3 l = lambda(u_); return B0 + l(0) * (B1 - B0) + l(1) * (B2 - B1) + l(2) * (B3 - B2); } gtsam::Vector interpolateBiasDot( const gtsam::Vector& B0, const gtsam::Vector& B1, const gtsam::Vector& B2, const gtsam::Vector& B3) const { const gtsam::Vector3 ldot = lambdaDot(u_, knot_dt_); return ldot(0) * (B1 - B0) + ldot(1) * (B2 - B1) + ldot(2) * (B3 - B2); } /** * Numerical body-frame angular velocity: * * omega_body = vee(R(t)^T * Rdot(t)) * * This is the prototype implementation. * Later replace this with the analytic recursive quaternion/SO(3) formula. */ gtsam::Vector3 interpolateBodyAngularVelocity( const gtsam::Rot3& R0, const gtsam::Rot3& R1, const gtsam::Rot3& R2, const gtsam::Rot3& R3) const { const double eps_t = std::min(1e-4, 0.01 * knot_dt_); const double eps_u = eps_t / knot_dt_; const gtsam::Rot3 Rt = interpolateRotationAtU(u_, R0, R1, R2, R3); if (u_ - eps_u >= 0.0 && u_ + eps_u < 1.0) { const gtsam::Rot3 Rm = interpolateRotationAtU(u_ - eps_u, R0, R1, R2, R3); const gtsam::Rot3 Rp = interpolateRotationAtU(u_ + eps_u, R0, R1, R2, R3); const gtsam::Matrix3 Rmat = Rt.matrix(); const gtsam::Matrix3 Rdot = (Rp.matrix() - Rm.matrix()) / (2.0 * eps_t); const gtsam::Matrix3 Omega = Rmat.transpose() * Rdot; gtsam::Vector3 omega; omega << 0.5 * (Omega(2, 1) - Omega(1, 2)), 0.5 * (Omega(0, 2) - Omega(2, 0)), 0.5 * (Omega(1, 0) - Omega(0, 1)); return omega; } if (u_ + eps_u < 1.0) { const gtsam::Rot3 Rp = interpolateRotationAtU(u_ + eps_u, R0, R1, R2, R3); return gtsam::Rot3::Logmap(Rt.inverse().compose(Rp)) / eps_t; } const gtsam::Rot3 Rm = interpolateRotationAtU(u_ - eps_u, R0, R1, R2, R3); return gtsam::Rot3::Logmap(Rm.inverse().compose(Rt)) / eps_t; } gtsam::Vector residual( const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3) const { const gtsam::Rot3 R_W_I = interpolateRotation(R0, R1, R2, R3); const gtsam::Vector3 pddot_W = interpolateAcceleration(P0, P1, P2, P3); const gtsam::Vector3 omega_body = interpolateBodyAngularVelocity(R0, R1, R2, R3); const gtsam::Vector B = interpolateBias(B0, B1, B2, B3); const gtsam::Vector Bdot = interpolateBiasDot(B0, B1, B2, B3); const gtsam::Vector3 ba = B.head<3>(); const gtsam::Vector3 bg = B.tail<3>(); const gtsam::Vector3 acc_pred_body = R_W_I.unrotate(pddot_W + gravity_W_) + ba; const gtsam::Vector3 gyro_pred_body = omega_body + bg; gtsam::Vector e(12); e.segment<3>(0) = acc_pred_body - acc_meas_; e.segment<3>(3) = gyro_pred_body - gyro_meas_; e.segment<6>(6) = Bdot; return e; } gtsam::Matrix numericalJacobianRot( int rot_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 3); for (int c = 0; c < 3; ++c) { gtsam::Vector3 d = gtsam::Vector3::Zero(); d(c) = eps; gtsam::Rot3 Rp0 = R0, Rp1 = R1, Rp2 = R2, Rp3 = R3; gtsam::Rot3 Rm0 = R0, Rm1 = R1, Rm2 = R2, Rm3 = R3; if (rot_index == 0) { Rp0 = retractRot(R0, d); Rm0 = retractRot(R0, -d); } else if (rot_index == 1) { Rp1 = retractRot(R1, d); Rm1 = retractRot(R1, -d); } else if (rot_index == 2) { Rp2 = retractRot(R2, d); Rm2 = retractRot(R2, -d); } else if (rot_index == 3) { Rp3 = retractRot(R3, d); Rm3 = retractRot(R3, -d); } const gtsam::Vector ep = residual(Rp0, P0, B0, Rp1, P1, B1, Rp2, P2, B2, Rp3, P3, B3); const gtsam::Vector em = residual(Rm0, P0, B0, Rm1, P1, B1, Rm2, P2, B2, Rm3, P3, B3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } gtsam::Matrix numericalJacobianPos( int pos_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 3); for (int c = 0; c < 3; ++c) { gtsam::Vector3 d = gtsam::Vector3::Zero(); d(c) = eps; gtsam::Point3 Pp0 = P0, Pp1 = P1, Pp2 = P2, Pp3 = P3; gtsam::Point3 Pm0 = P0, Pm1 = P1, Pm2 = P2, Pm3 = P3; if (pos_index == 0) { Pp0 = retractPoint(P0, d); Pm0 = retractPoint(P0, -d); } else if (pos_index == 1) { Pp1 = retractPoint(P1, d); Pm1 = retractPoint(P1, -d); } else if (pos_index == 2) { Pp2 = retractPoint(P2, d); Pm2 = retractPoint(P2, -d); } else if (pos_index == 3) { Pp3 = retractPoint(P3, d); Pm3 = retractPoint(P3, -d); } const gtsam::Vector ep = residual(R0, Pp0, B0, R1, Pp1, B1, R2, Pp2, B2, R3, Pp3, B3); const gtsam::Vector em = residual(R0, Pm0, B0, R1, Pm1, B1, R2, Pm2, B2, R3, Pm3, B3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } gtsam::Matrix numericalJacobianBias( int bias_index, const gtsam::Rot3& R0, const gtsam::Point3& P0, const gtsam::Vector& B0, const gtsam::Rot3& R1, const gtsam::Point3& P1, const gtsam::Vector& B1, const gtsam::Rot3& R2, const gtsam::Point3& P2, const gtsam::Vector& B2, const gtsam::Rot3& R3, const gtsam::Point3& P3, const gtsam::Vector& B3, double eps) const { gtsam::Matrix J(12, 6); for (int c = 0; c < 6; ++c) { gtsam::Vector d = gtsam::Vector::Zero(6); d(c) = eps; gtsam::Vector Bp0 = B0, Bp1 = B1, Bp2 = B2, Bp3 = B3; gtsam::Vector Bm0 = B0, Bm1 = B1, Bm2 = B2, Bm3 = B3; if (bias_index == 0) { Bp0 = retractBias(B0, d); Bm0 = retractBias(B0, -d); } else if (bias_index == 1) { Bp1 = retractBias(B1, d); Bm1 = retractBias(B1, -d); } else if (bias_index == 2) { Bp2 = retractBias(B2, d); Bm2 = retractBias(B2, -d); } else if (bias_index == 3) { Bp3 = retractBias(B3, d); Bm3 = retractBias(B3, -d); } const gtsam::Vector ep = residual(R0, P0, Bp0, R1, P1, Bp1, R2, P2, Bp2, R3, P3, Bp3); const gtsam::Vector em = residual(R0, P0, Bm0, R1, P1, Bm1, R2, P2, Bm2, R3, P3, Bm3); J.col(c) = (ep - em) / (2.0 * eps); } return J; } }; } // namespace ctuwb ``` ## Add it in `main.cpp` ```cpp #include "IMUSplineFactor.h" #include <gtsam/inference/Symbol.h> #include <gtsam/nonlinear/NonlinearFactorGraph.h> #include <gtsam/noiseModel/Diagonal.h> using gtsam::symbol_shorthand::R; using gtsam::symbol_shorthand::P; using gtsam::symbol_shorthand::B; void addIMUFactorExample(gtsam::NonlinearFactorGraph& graph) { const int i = 25; const double u = 0.37; const double knot_dt = 0.1; gtsam::Vector3 acc_meas; acc_meas << 0.02, -0.01, 9.80; gtsam::Vector3 gyro_meas; gyro_meas << 0.001, -0.002, 0.004; // Match this to your world convention. // For a z-up world, start with +9.81 in z if your stationary IMU reads about +9.81 on body z. gtsam::Vector3 gravity_W; gravity_W << 0.0, 0.0, 9.81; const double sigma_acc = 0.10; const double sigma_gyro = 0.01; const double sigma_ba_dot = 0.05; const double sigma_bg_dot = 0.005; gtsam::Vector sigmas(12); sigmas.segment<3>(0).setConstant(sigma_acc); sigmas.segment<3>(3).setConstant(sigma_gyro); sigmas.segment<3>(6).setConstant(sigma_ba_dot); sigmas.segment<3>(9).setConstant(sigma_bg_dot); auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas); graph.add(boost::make_shared<ctuwb::IMUSplineFactor>( R(i - 2), P(i - 2), B(i - 2), R(i - 1), P(i - 1), B(i - 1), R(i), P(i), B(i), R(i + 1), P(i + 1), B(i + 1), u, knot_dt, acc_meas, gyro_meas, gravity_W, noise)); } ``` Initialize bias knots like this: ```cpp for (int k = 0; k < num_knots; ++k) { values.insert(R(k), gtsam::Rot3::Identity()); values.insert(P(k), gtsam::Point3(0.0, 0.0, 0.0)); gtsam::Vector bias = gtsam::Vector::Zero(6); values.insert(B(k), bias); } ``` For the first real run, use **100 Hz IMU factors**, not all 1000 Hz UTIL IMU samples. Once the graph converges, increase the IMU rate and benchmark.
+
+
+give me this file to download because its not renedred and looks shit
+
+
+Thought for 59s
+Done — download the header file here:
+Download IMUSplineFactor.h
+
+
+now give me the main file 
+
+
+Thought for 37s
+Done — download it here:
+Download main.cpp
+This main.cpp uses IMUSplineFactor.h, creates synthetic stationary IMU data, builds a GTSAM graph with cubic spline knots, adds IMU spline factors, anchors the first knots, and runs Levenberg–Marquardt optimization.
+
+
+I wanted a main file which used imu and uwb factor using reading a csv file which is the dataset and also reading the anchor constelation in a text file
+
+
+Thought for 2m 49s
+You’re right — the previous main.cpp was only a synthetic test. I made a new one that reads:
+•	IMU CSV
+•	TDoA/UWB CSV
+•	anchor constellation text file
+•	uses both IMUSplineFactor.h and TDOASplineFactor.h
+•	builds a cubic spline GTSAM graph
+•	initializes knots using IMU propagation
+•	adds downsampled IMU factors and all TDoA factors
+•	optimizes and writes estimated knots to CSV
+Download it here:
+Download main.cpp
+Expected file formats:
+# imu.csv
+time,ax,ay,az,gx,gy,gz
+# tdoa.csv
+time,anchor_a,anchor_b,tdoa_m
+# anchors.txt
+id x y z
+0 0.0 0.0 2.0
+1 4.0 0.0 2.0
+Example run:
+./ctuwb_gtsam \
+  --imu imu.csv \
+  --tdoa tdoa.csv \
+  --anchors anchors.txt \
+  --out estimated_knots.csv \
+  --knot_dt 0.1 \
+  --imu_stride 10 \
+  --duration 20
+If your timestamps are in nanoseconds:
+--imu_time_scale 1e-9 --tdoa_time_scale 1e-9
+If your TDoA values are in seconds instead of meters:
+--tdoa_scale 299792458.0
+If the TDoA sign is reversed because of anchor ordering:
+--tdoa_sign -1
+

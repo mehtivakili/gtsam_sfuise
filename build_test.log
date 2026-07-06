@@ -1,0 +1,118 @@
+In file included from test_jacobians.cpp:5:
+factors/IMUSplineFactor.h:99:7: error: ‘gtsam::OptionalMatrixVecType’ has not been declared
+   99 |       gtsam::OptionalMatrixVecType H = nullptr) const override {
+      |       ^~~~~
+factors/IMUSplineFactor.h:97:17: error: ‘gtsam::Vector ctuwb::IMUSplineFactor::unwhitenedError(const gtsam::Values&, int) const’ marked ‘override’, but does not override
+   97 |   gtsam::Vector unwhitenedError(
+      |                 ^~~~~~~~~~~~~~~
+factors/IMUSplineFactor.h:99:40: error: could not convert ‘nullptr’ from ‘std::nullptr_t’ to ‘int’
+   99 |       gtsam::OptionalMatrixVecType H = nullptr) const override {
+      |                                        ^~~~~~~
+      |                                        |
+      |                                        std::nullptr_t
+factors/IMUSplineFactor.h: In member function ‘gtsam::Vector ctuwb::IMUSplineFactor::unwhitenedError(const gtsam::Values&, int) const’:
+factors/IMUSplineFactor.h:124:8: error: base operand of ‘->’ is not a pointer
+  124 |       H->resize(12);
+      |        ^~
+factors/IMUSplineFactor.h:146:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  146 |       (*H)[0] = J_R0;
+      |        ^~
+factors/IMUSplineFactor.h:147:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  147 |       (*H)[1] = J_P0;
+      |        ^~
+factors/IMUSplineFactor.h:148:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  148 |       (*H)[2] = J_B0;
+      |        ^~
+factors/IMUSplineFactor.h:149:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  149 |       (*H)[3] = J_R1;
+      |        ^~
+factors/IMUSplineFactor.h:150:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  150 |       (*H)[4] = J_P1;
+      |        ^~
+factors/IMUSplineFactor.h:151:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  151 |       (*H)[5] = J_B1;
+      |        ^~
+factors/IMUSplineFactor.h:152:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  152 |       (*H)[6] = J_R2;
+      |        ^~
+factors/IMUSplineFactor.h:153:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  153 |       (*H)[7] = J_P2;
+      |        ^~
+factors/IMUSplineFactor.h:154:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  154 |       (*H)[8] = J_B2;
+      |        ^~
+factors/IMUSplineFactor.h:155:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  155 |       (*H)[9] = J_R3;
+      |        ^~
+factors/IMUSplineFactor.h:156:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  156 |       (*H)[10] = J_P3;
+      |        ^~
+factors/IMUSplineFactor.h:157:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  157 |       (*H)[11] = J_B3;
+      |        ^~
+factors/IMUSplineFactor.h:166:8: error: base operand of ‘->’ is not a pointer
+  166 |       H->resize(12);
+      |        ^~
+factors/IMUSplineFactor.h:172:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  172 |       (*H)[0]  = numericalJacobianRot(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot);
+      |        ^~
+factors/IMUSplineFactor.h:173:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  173 |       (*H)[1]  = numericalJacobianPos(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos);
+      |        ^~
+factors/IMUSplineFactor.h:174:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  174 |       (*H)[2]  = numericalJacobianBias(0, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias);
+      |        ^~
+factors/IMUSplineFactor.h:176:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  176 |       (*H)[3]  = numericalJacobianRot(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot);
+      |        ^~
+factors/IMUSplineFactor.h:177:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  177 |       (*H)[4]  = numericalJacobianPos(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos);
+      |        ^~
+factors/IMUSplineFactor.h:178:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  178 |       (*H)[5]  = numericalJacobianBias(1, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias);
+      |        ^~
+factors/IMUSplineFactor.h:180:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  180 |       (*H)[6]  = numericalJacobianRot(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot);
+      |        ^~
+factors/IMUSplineFactor.h:181:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  181 |       (*H)[7]  = numericalJacobianPos(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos);
+      |        ^~
+factors/IMUSplineFactor.h:182:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  182 |       (*H)[8]  = numericalJacobianBias(2, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias);
+      |        ^~
+factors/IMUSplineFactor.h:184:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  184 |       (*H)[9]  = numericalJacobianRot(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_rot);
+      |        ^~
+factors/IMUSplineFactor.h:185:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  185 |       (*H)[10] = numericalJacobianPos(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_pos);
+      |        ^~
+factors/IMUSplineFactor.h:186:8: error: invalid type argument of unary ‘*’ (have ‘int’)
+  186 |       (*H)[11] = numericalJacobianBias(3, R0, P0, B0, R1, P1, B1, R2, P2, B2, R3, P3, B3, eps_bias);
+      |        ^~
+test_jacobians.cpp: In function ‘int main()’:
+test_jacobians.cpp:23:19: error: cannot declare variable ‘factor’ to be of abstract type ‘ctuwb::IMUSplineFactor’
+   23 |   IMUSplineFactor factor(0,1,2,3,4,5,6,7,8,9,10,11, u, dt, acc, gyro, grav, noiseModel::Isotropic::Sigma(12, 1.0));
+      |                   ^~~~~~
+factors/IMUSplineFactor.h:47:7: note:   because the following virtual functions are pure within ‘ctuwb::IMUSplineFactor’:
+   47 | class IMUSplineFactor : public gtsam::NoiseModelFactor {
+      |       ^~~~~~~~~~~~~~~
+In file included from factors/IMUSplineFactor.h:15:
+/usr/include/gtsam/nonlinear/NonlinearFactor.h:233:18: note:     ‘virtual gtsam::Vector gtsam::NoiseModelFactor::unwhitenedError(const gtsam::Values&, boost::optional<std::vector<Eigen::Matrix<double, -1, -1> >&>) const’
+  233 |   virtual Vector unwhitenedError(const Values& x,
+      |                  ^~~~~~~~~~~~~~~
+test_jacobians.cpp:35:51: error: cannot convert ‘boost::optional<std::vector<Eigen::Matrix<double, -1, -1> >&>’ to ‘int’
+   35 |   Vector err_num = factor.unwhitenedError(values, optH_num);
+      |                                                   ^~~~~~~~
+      |                                                   |
+      |                                                   boost::optional<std::vector<Eigen::Matrix<double, -1, -1> >&>
+factors/IMUSplineFactor.h:99:36: note:   initializing argument 2 of ‘gtsam::Vector ctuwb::IMUSplineFactor::unwhitenedError(const gtsam::Values&, int) const’
+   99 |       gtsam::OptionalMatrixVecType H = nullptr) const override {
+      |       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~
+test_jacobians.cpp:39:51: error: cannot convert ‘boost::optional<std::vector<Eigen::Matrix<double, -1, -1> >&>’ to ‘int’
+   39 |   Vector err_ana = factor.unwhitenedError(values, optH_ana);
+      |                                                   ^~~~~~~~
+      |                                                   |
+      |                                                   boost::optional<std::vector<Eigen::Matrix<double, -1, -1> >&>
+factors/IMUSplineFactor.h:99:36: note:   initializing argument 2 of ‘gtsam::Vector ctuwb::IMUSplineFactor::unwhitenedError(const gtsam::Values&, int) const’
+   99 |       gtsam::OptionalMatrixVecType H = nullptr) const override {
+      |       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~
